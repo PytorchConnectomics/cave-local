@@ -133,7 +133,8 @@ def test_paint_defaults_and_operational_identity():
         'max_paint_voxels': 200000, 'max_box_voxels': [2048, 2048, 2048],
         'max_cut_distance_nm': 1000, 'max_painted_atoms': 256, 'max_removed_edges': 2000,
         'max_contact_voxels': 2000000, 'max_object_atoms': 100000, 'max_seconds': 60, 'max_request_bytes': 262144,
-        'max_strokes': 128, 'max_total_points': 2048, 'max_raster_work': 4000000}
+        'max_strokes': 128, 'max_total_points': 2048, 'max_raster_work': 4000000,
+        'manual_enabled': False, 'max_other_objects': 8, 'max_edit_operations': 32}
     assert creator.validate_paint_config({}) == expected
     from ingest_segmentation_iteration import data_spec
     meta = paint_manifest({})
@@ -155,6 +156,7 @@ def test_create_paint_switch_requires_an_explicit_fixture():
     creator.enable_fixture_paint(meta)
     assert meta['supervoxel_split']['enabled']
     assert meta['supervoxel_split']['paint']['enabled']
+    assert meta['supervoxel_split']['paint']['manual_enabled']
     assert meta['supervoxel_split']['paint']['max_raster_work'] == 4000000
     meta['atom_policy'] = 'source_labels'
     with pytest.raises(ValueError, match='agglomerated'):

@@ -75,6 +75,12 @@ def add_paint_geometry(original):
     # Independent, non-touching atoms for near/far fake merges in the verifier.
     labels[42:46, 2:14, 18:22] = 1501
     labels[42:46, 2:14, 26:30] = 1502
+    # Independent manual-paint smoke targets, away from version-1 geometries.
+    labels[50:54, 2:10, 2:10] = 1601
+    labels[50:54, 2:10, 18:24] = 1602
+    # Interior bisect target: root-based voxel lookup expands its search box,
+    # so every witness must also lie away from the dataset boundary.
+    labels[50:54, 16:24, 18:26] = 1603
     # A second pristine pair is required: reactivating the first fake merge
     # retains its original creating timestamp, so it cannot test new locality.
     labels[42:46, 18:30, 18:22] = 1503
@@ -86,6 +92,9 @@ def add_paint_geometry(original):
         'multi': {'labels': [1101, 1102, 1103, 1104],
                   'sources_vox': [[3, 20, 28], [6, 20, 28]],
                   'sinks_vox': [[9, 20, 28], [12, 20, 28]]},
+        'manual_smoke': {'erase_vox': [4, 5, 51], 'erase_remainder_vox': [2, 3, 50],
+                         'target_vox': [20, 5, 51], 'background_vox': [24, 5, 51],
+                         'smoke_erase_vox': [4, 4, 51], 'publication_erase_vox': [20, 4, 51]},
         'seam': {'labels': [1201], 'sources_vox': [[14, 5, 35]], 'sinks_vox': [[18, 5, 35]],
                  'repaint_sources_vox': [[12, 5, 35]], 'repaint_sinks_vox': [[15, 5, 35]],
                  'face_vox': [16, 5, 35]},
@@ -194,8 +203,9 @@ def create(output, variant="zyx", policy="source_labels", graph=None, port=8181,
         manifest["supervoxel_split"] = {"enabled": True, "grid_xyz": [4, 4, 4],
                                        "max_atoms": 64, "max_seconds": 30}
     if paint:
-        from supervoxel_paint import PAINT_LIMITS
-        manifest['supervoxel_split']['paint'] = {**PAINT_LIMITS, 'enabled': True}
+        from supervoxel_paint import PAINT_LIMITS, MANUAL_LIMITS
+        manifest['supervoxel_split']['paint'] = {**PAINT_LIMITS, **MANUAL_LIMITS,
+                                                  'enabled': True, 'manual_enabled': True}
     for name, data in [("manifest.json", manifest), ("expected.json", {
         "variant": variant, "shape_xyz": shape, "axes": axes, "unit": unit,
         "foreground_voxels": int(np.count_nonzero(labels)), "labels": expected,

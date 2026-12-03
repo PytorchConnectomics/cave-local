@@ -105,3 +105,9 @@ Read the [paint API, limits and provenance contract](../../docs/operations.md#pa
 Paint remains off by default, and no real-volume enablement follows from a
 successful fixture test. Record the new paint cases separately from existing
 svsplit acceptance. The client brush is a separate cave-seg-bio change.
+
+The same generated `--paint` fixture sets the experimental manual-paint flag.
+The [version-2 contract](../../docs/operations.md#manual-paint-experimental-contract-incomplete)
+is incomplete and must not be enabled on real data. A passing existing paint
+verifier does not establish manual-paint acceptance; use the separate planned
+checks in [testing](../../docs/testing.md) and report what was actually run.

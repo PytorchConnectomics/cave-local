@@ -33,6 +33,8 @@ PAINT_LIMITS = {
 }
 RASTER_BATCH_VOXELS = 65536
 
+MANUAL_LIMITS = {"manual_enabled": False, "max_other_objects": 8, "max_edit_operations": 32}
+
 
 class PaintError(ValueError):
     def __init__(self, kind, message, *, locations_nm=None, supervoxels=None):
@@ -61,6 +63,16 @@ class Paint:
     sources: tuple
     sinks: tuple
     original: dict
+
+
+@dataclass(frozen=True)
+class ManualPaint:
+    mode: str | None
+    target: int | None
+    anchor_nm: tuple | None
+    strokes: tuple
+    original: dict
+    state_of: str | None = None
 
 
 def check_deadline(deadline):
@@ -148,6 +160,62 @@ also supported here so callers can preserve that ordering without Flask.
             group.append(Stroke(points, float(stroke["radius_nm"]), stroke.get("order")))
         parsed.append(tuple(group))
     return Paint(*parsed, deepcopy(paint))
+
+
+def parse_manual_paint(body, limits=None):
+    """Parse one-colour v2 strokes or a read-only state query.
+
+    The v1 stroke validator remains authoritative for individual strokes and
+    their limits. Its two copies of the stroke list are allowed twice the
+    request-level counts, so one v2 label consumes exactly its own budget.
+    """
+    limits = _limits(limits)
+    if isinstance(body, (bytes, bytearray, str)):
+        raw = body.encode('utf-8') if isinstance(body, str) else body
+        if len(raw) > limits['max_request_bytes']:
+            raise PaintError('limit', 'Paint request body exceeds max_request_bytes')
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeError) as exc:
+            raise PaintError('limit', 'Paint request must be valid JSON') from exc
+    if not isinstance(body, dict) or set(body) != {'paint'} or not isinstance(body['paint'], dict):
+        raise PaintError('limit', 'Manual paint requires only a paint object')
+    value = body['paint']
+    if type(value.get('version')) is not int or value['version'] != 2:
+        raise PaintError('limit', 'Manual paint version must be 2')
+    if 'state_of' in value:
+        record = value['state_of']
+        if (set(value) != {'version', 'state_of'} or not isinstance(record, str) or not record
+                or len(record) > 128 or not all(c.isascii() and (c.isalnum() or c in '-_') for c in record)):
+            raise PaintError('limit', 'Invalid manual paint state query')
+        return ManualPaint(None, None, None, (), deepcopy(value), record)
+    if set(value) - {'version', 'mode', 'target', 'anchor_nm', 'strokes'}:
+        raise PaintError('limit', 'Unknown manual paint field')
+    mode = value.get('mode')
+    if mode not in ('add', 'erase'):
+        raise PaintError('limit', 'Manual paint mode must be add or erase')
+    target = value.get('target')
+    if (not isinstance(target, str) or not target or len(target) > 20 or not target.isascii()
+            or not target.isdecimal() or not 0 < int(target) < 2**64):
+        raise PaintError('bad_target', 'Manual paint target must be a nonzero uint64 root id string')
+    anchor = value.get('anchor_nm')
+    if anchor is not None:
+        if not isinstance(anchor, (list, tuple)) or len(anchor) != 3 or not all(_number(x) for x in anchor):
+            raise PaintError('limit', 'Manual paint anchor must be a finite XYZ point')
+        anchor = tuple(float(x) for x in anchor)
+    strokes = value.get('strokes')
+    doubled_limits = {**limits, 'max_strokes': limits['max_strokes'] * 2,
+                      'max_total_points': limits['max_total_points'] * 2}
+    parsed = parse_paint({'paint': {'version': 1, 'sources': strokes, 'sinks': strokes}}, doubled_limits)
+    return ManualPaint(mode, int(target), anchor, parsed.sources, deepcopy(value))
+
+
+def rasterize_manual(paint, resolution_nm_xyz, shape_xyz, limits=None, deadline=None, *, checkpoint=None):
+    """Rasterize a parsed manual request as one label using the v1 geometry."""
+    if paint.state_of is not None:
+        raise ValueError('A state query has no strokes to rasterize')
+    single_label = Paint(paint.strokes, (), paint.original)
+    return rasterize(single_label, resolution_nm_xyz, shape_xyz, limits, deadline, checkpoint=checkpoint)[0]
 
 
 def _xyz(value, name, *, positive=False, integral=False):

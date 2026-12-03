@@ -55,7 +55,18 @@ class RefineResult:
     count: int = 0
     operation_ids: list[str] = field(default_factory=list)
     new_ids: dict[int, list[int]] = field(default_factory=dict)
+    claimed_ids: dict[int, list[int]] = field(default_factory=dict)
     elapsed_seconds: float = 0.0
+
+
+@dataclass
+class AllocationResult:
+    operation_id: str
+    atom_ids: list[int]
+    root_ids: list[int]
+    # Native undo reads a merge's endpoints at least 100 ms before its log
+    # timestamp. Do not merge these roots before this publication time.
+    merge_not_before: str
 
 
 def _fsync_directory(path):
@@ -692,8 +703,13 @@ def _compute_pieces(snapshot, request, grid_xyz, spacing, whole_atom=False):
     """Grid pieces, with each grid piece holding both seed groups split by a seeded watershed. ``whole_atom`` (paint)
     treats the atom as one grid cell when it is at most WHOLE_ATOM_MAX_VOXELS, so a painted atom becomes its
     source side, its sink side and any disconnected parts, not every grid cell it covers."""
-    from supervoxel_split import grid_pieces, seeded_pieces
+    from supervoxel_split import grid_pieces, seeded_pieces, mask_pieces
     mask = snapshot["voxels"] == snapshot["atom"]
+    if "claim_vox" in request:
+        if "source_vox" in request or "sink_vox" in request:
+            raise ValueError("claim_vox cannot be combined with watershed seeds")
+        pieces, count, _ = mask_pieces(mask, request["claim_vox"])
+        return pieces, count
     if whole_atom and int(mask.sum()) <= WHOLE_ATOM_MAX_VOXELS:
         grid_xyz = np.maximum(np.asarray(snapshot["lo"], int) + np.asarray(mask.shape[::-1]), 1)
     pieces, count = grid_pieces(mask, snapshot["lo"], grid_xyz)
@@ -978,6 +994,9 @@ class PublicationStore:
         data = self.journal.data
         fixture_fault("verify", self.data_dir, operation_id=data["operation_id"])
         tables = load_atom_tables(self.data_dir)
+        if data.get("kind") == "background_allocation":
+            self._verify_allocation(tables)
+            return
         new, old = np.asarray(data["new_atoms"], np.uint64), int(data["old_atom"])
         if not np.all(self.cg.get_roots(new) == data["root"]):
             raise ValueError("New atoms do not resolve to the original root")
@@ -1005,12 +1024,53 @@ class PublicationStore:
         _validate_cross_edges(self.cg, data["l2"], tables.retired)
         validate_preconditions(self.cg, data, publishing=True)
 
+    def _verify_allocation(self, tables):
+        data = self.journal.data
+        atoms = np.asarray(data["new_atoms"], np.uint64)
+        roots = np.asarray(data["allocation_roots"], np.uint64)
+        if not np.array_equal(self.cg.get_roots(atoms), roots):
+            raise ValueError("Allocated atoms do not resolve to their singleton roots")
+        for atom, root in zip(atoms, roots):
+            if set(map(int, self.cg.get_subgraph_leaves(root))) != {int(atom)}:
+                raise ValueError("Allocated root is not a single-atom object")
+        if not np.all(np.isin(atoms, tables.index[:, 0])):
+            raise ValueError("Allocated atom table rows are missing")
+        for atom in atoms:
+            pos = int(np.searchsorted(tables.lineage['new'], atom))
+            if (pos == len(tables.lineage) or tables.lineage['new'][pos] != atom
+                    or tables.lineage['old'][pos] != 0):
+                raise ValueError("Allocated atom background lineage is missing")
+        volume = _volume(self.data_dir)
+        counts = {int(atom): 0 for atom in atoms}
+        for chunk in data["chunks"]:
+            before = np.load(self.journal.path / chunk["before"])
+            after = np.load(self.journal.path / chunk["after"])
+            current = _read_xyz(volume, chunk["lo"], chunk["hi"]).transpose(2, 1, 0)
+            if not np.array_equal(current, after):
+                raise ValueError("Allocated voxel chunk differs from staged payload")
+            changed = before != after
+            if np.any(before[changed] != 0) or not np.all(np.isin(after[changed], atoms)):
+                raise ValueError("Allocation did not exclusively replace background")
+            for atom in atoms:
+                counts[int(atom)] += int(np.count_nonzero(after[changed] == atom))
+        if [counts[int(atom)] for atom in atoms] != data["allocation_counts"]:
+            raise ValueError("Allocated voxel count differs from staged components")
+        for item in data["files"]:
+            if _sha(item["destination"]) != item["sha256"]:
+                raise ValueError("Published file differs from its staged payload")
+        for items in data["cells"].values():
+            for item in items:
+                if not self._cell_matches(item):
+                    raise ValueError("Published Bigtable cell differs from its staged payload")
+        _validate_allocation_preconditions(self.cg, data)
+
 
 def _recover_locked(cg, data_dir, repair=False):
     from supervoxel_history import cleanup_temporary_symlinks
     cleanup_temporary_symlinks(data_dir)
     results = []
     for journal in journals(data_dir):
+        lock_roots = journal.data.get("lock_roots", journal.data["roots"])
         state = journal.state
         if state in ("done", "aborted"):
             continue
@@ -1018,12 +1078,12 @@ def _recover_locked(cg, data_dir, repair=False):
             try:
                 journal.abort()
             finally:
-                _release(cg.client, journal.data["roots"], np.uint64(journal.data["operation_id"]))
+                _release(cg.client, lock_roots, np.uint64(journal.data["operation_id"]))
             results.append({"operation_id": journal.data["operation_id"], "state": "aborted"})
             continue
         if state == "verified":
             _finalize(journal, data_dir)
-            _release(cg.client, journal.data["roots"], np.uint64(journal.data["operation_id"]))
+            _release(cg.client, lock_roots, np.uint64(journal.data["operation_id"]))
             results.append({"operation_id": journal.data["operation_id"], "state": "done"})
             continue
         if state == "verify_failed" and not repair:
@@ -1034,11 +1094,11 @@ def _recover_locked(cg, data_dir, repair=False):
         # retained locks after a process crash instead of waiting 180 seconds
         # for expiry. Missing locks are acquired through the same native path.
         operation = np.uint64(journal.data["operation_id"])
-        retained = [root for root in journal.data["roots"]
+        retained = [root for root in lock_roots
                     if cg.client.get_lock_timestamp(np.uint64(root), operation) is not None]
         if retained:
             _renew(cg.client, retained, operation)
-        missing = sorted(set(journal.data["roots"]) - set(retained))
+        missing = sorted(set(lock_roots) - set(retained))
         locked = list(retained)
         if missing:
             acquired, newly_locked = _unwrapped_lock(cg.client, missing, operation)
@@ -1047,14 +1107,18 @@ def _recover_locked(cg, data_dir, repair=False):
                 raise RefinementError(f"Cannot lock every root for recovery of {journal.data['operation_id']}")
             locked.extend(map(int, newly_locked))
         try:
-            if set(map(int, locked)) != set(journal.data["roots"]):
+            if set(map(int, locked)) != set(lock_roots):
                 raise PreconditionsChanged("Recovery lock set changed")
-            _renew(cg.client, locked, operation)
-            validate_preconditions(cg, journal.data, publishing=True)
+            if len(locked):
+                _renew(cg.client, locked, operation)
+            if journal.data.get("kind") == "background_allocation":
+                _validate_allocation_preconditions(cg, journal.data)
+            else:
+                validate_preconditions(cg, journal.data, publishing=True)
             journal.data["replay_count"] += 1
             journal.save()
             publish_journal(journal, PublicationStore(cg, journal, data_dir),
-                            renew=lambda: _renew(cg.client, locked, operation), data_dir=data_dir)
+                            renew=lambda: _renew(cg.client, locked, operation) if locked else None, data_dir=data_dir)
             results.append({"operation_id": journal.data["operation_id"], "state": journal.state})
         finally:
             _release(cg.client, locked, operation)
@@ -1144,8 +1208,333 @@ def _allocate(cg, snapshot, tables, count):
     return new
 
 
+def _validate_allocation_preconditions(cg, data):
+    """Check the existing neighbours whose stored edge files were changed."""
+    roots = data["lock_roots"]
+    if roots and not np.all(cg.is_latest_roots(np.asarray(roots, np.uint64))):
+        raise PreconditionsChanged("an allocation neighbour is no longer current")
+    for root in roots:
+        if _root_timestamp(cg, root) != data["root_timestamps"][str(root)]:
+            raise PreconditionsChanged(f"allocation neighbour root {root} changed")
+    for text, expected in data["l2"].items():
+        node = np.uint64(text)
+        children = np.asarray(cg.get_children(node), np.uint64)
+        if (int(cg.get_root(node)) != expected["root"]
+                or sorted(map(int, children)) != expected["children"]
+                or (len(children) and not np.all(cg.get_parents(children) == node))):
+            raise PreconditionsChanged(f"allocation neighbour level-2 node {node} changed")
+
+
+def _allocation_neighbours(cg, atoms):
+    atoms = np.asarray(sorted(atoms), np.uint64)
+    if not len(atoms):
+        return [], {}, {}
+    parents = cg.get_parents(atoms)
+    nodes = np.unique(parents)
+    node_roots = cg.get_roots(nodes)
+    roots = sorted(set(map(int, node_roots)))
+    l2 = {}
+    for node, root in zip(nodes, node_roots):
+        children = np.asarray(cg.get_children(node), np.uint64)
+        if not len(children) or not np.all(cg.get_parents(children) == node):
+            raise PreconditionsChanged("allocation neighbour level-2 node was retired")
+        l2[str(int(node))] = {"root": int(root), "children": sorted(map(int, children))}
+    return roots, {str(root): _root_timestamp(cg, root) for root in roots}, l2
+
+
+def _allocation_inputs(cg, coords, volume):
+    """Read selected zero voxels and all face neighbours, one chunk at a time."""
+    from supervoxel_split import background_components
+    chunk_size = np.asarray(cg.meta.graph_config.CHUNK_SIZE, np.int64)
+    shape = np.asarray(volume.volume_size, np.int64)
+    coords = np.asarray(coords)
+    groups = background_components(coords, chunk_size)
+    if not groups:
+        raise ValueError("background allocation requires painted voxels")
+    if np.any(coords >= shape):
+        raise ValueError("background allocation voxel lies outside the volume")
+    chunks = {}
+    def read_chunk(coord):
+        coord = tuple(map(int, coord))
+        if coord not in chunks:
+            lo = np.asarray(coord, int) * chunk_size
+            hi = np.minimum(lo + chunk_size, shape)
+            chunks[coord] = (lo, hi, _read_xyz(volume, lo, hi).transpose(2, 1, 0).copy())
+        return chunks[coord]
+    def at(point):
+        lo, _, value = read_chunk(point // chunk_size)
+        return int(value[tuple((point - lo)[::-1])])
+    chosen = {tuple(map(int, point)) for _, points in groups for point in points}
+    neighbours = set()
+    for point in sorted(chosen):
+        p = np.asarray(point, np.int64)
+        if at(p) != 0:
+            raise PreconditionsChanged("background allocation preimage is no longer zero")
+        for axis in range(3):
+            for direction in (-1, 1):
+                q = p.copy()
+                q[axis] += direction
+                if np.any(q < 0) or np.any(q >= shape) or tuple(map(int, q)) in chosen:
+                    continue
+                value = at(q)
+                if value:
+                    neighbours.add(value)
+    return groups, chunks, neighbours
+
+
+def _allocation_ids(cg, groups, tables):
+    """Reserve new L1/L2/root ids, including for previously empty chunks."""
+    atoms, roots, l2s = [], [], []
+    by_chunk = {}
+    for coord, _ in groups:
+        by_chunk[coord] = by_chunk.get(coord, 0) + 1
+    reserved = {}
+    for coord, count in sorted(by_chunk.items()):
+        cid = cg.get_chunk_id(layer=1, x=coord[0], y=coord[1], z=coord[2])
+        same = cg.get_chunk_ids_from_node_ids(tables.index[:, 0]) == cid
+        maximum = int(tables.index[same, 0].max()) if np.any(same) else int(cid)
+        current = int(cg.client.get_max_node_id(cid))
+        if max(current, maximum) - int(cid) + count > int(cg.get_segment_id_limit(cid)):
+            raise ValueError("Background allocation would exhaust atomic ID space")
+        if current < maximum:
+            cg.client.create_node_ids(cid, maximum - current)
+        reserved[coord] = iter(cg.client.create_node_ids(cid, count))
+    for coord, _ in groups:
+        atom = next(reserved[coord])
+        l2_chunk = cg.get_chunk_id(layer=2, x=coord[0], y=coord[1], z=coord[2])
+        current = int(cg.client.get_max_node_id(l2_chunk))
+        if current - int(l2_chunk) + 1 > int(cg.get_segment_id_limit(l2_chunk)):
+            raise ValueError("Background allocation would exhaust level-2 ID space")
+        l2 = cg.id_client.create_node_id(l2_chunk)
+        root_chunk = cg.get_parent_chunk_id(l2, cg.meta.layer_count)
+        root = cg.id_client.create_node_id(root_chunk, root_chunk=True)
+        atoms.append(int(atom))
+        l2s.append(int(l2))
+        roots.append(int(root))
+    if (len(set(atoms)) != len(atoms)
+            or np.any(np.isin(np.asarray(atoms, np.uint64), tables.index[:, 0]))):
+        raise ValueError("PCG allocated duplicate background atom IDs")
+    return atoms, l2s, roots
+
+
+def _stage_allocation(cg, groups, chunks, atoms, l2s, roots, neighbour_state,
+                      operation, data_dir, volume):
+    from cloudvolume import CloudVolume
+    from pychunkedgraph.graph.edges import Edges, EDGE_TYPES
+    from pychunkedgraph.io.edges import get_chunk_edges, put_chunk_edges
+    from supervoxel_history import stage_generation, LINEAGE_DTYPE
+    from supervoxel_split import internal_affinity
+    data_dir = Path(data_dir)
+    path = data_dir / "supervoxel_splits" / "journal" / str(operation)
+    path.mkdir(parents=True, exist_ok=False)
+    payload = path / "payload"
+    payload.mkdir()
+    now_ms = int(time.time() * 1000)
+    timestamp = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
+    following = timestamp + timedelta(milliseconds=1)
+    point_atom = {tuple(map(int, point)): atom
+                  for (_, points), atom in zip(groups, atoms) for point in points}
+    rows, boxes = [], []
+    for (_, points), atom in zip(groups, atoms):
+        rows.append([atom, 0, *map(int, points[len(points) // 2])])
+        boxes.append([*map(int, points.min(axis=0)), *map(int, points.max(axis=0) + 1)])
+    generation = stage_generation(
+        data_dir, new_index_rows=np.asarray(rows, np.uint64),
+        new_bounds_rows=np.asarray(boxes, np.uint32),
+        new_initial_roots=np.asarray(roots, np.uint64),
+        new_lineage_rows=np.asarray([(atom, 0, now_ms, str(operation)) for atom in atoms],
+                                    dtype=LINEAGE_DTYPE),
+        destination=path / "generation")
+    generation_hashes = {p.name: _sha(p) for p in generation.iterdir() if p.is_file()}
+    files, chunk_metadata = [], []
+    atomic = payload / "atomic"
+    staged_volume = CloudVolume("file://" + str(atomic), info=volume.info,
+                                compress=True, progress=False, cache=False, parallel=1,
+                                fill_missing=False)
+    staged_volume.commit_info()
+    chunk_size = np.asarray(cg.meta.graph_config.CHUNK_SIZE, np.int64)
+    edited = sorted({coord for coord, _ in groups})
+    for coord in edited:
+        lo, hi, before = chunks[coord]
+        after = before.copy()
+        for (group, points), atom in zip(groups, atoms):
+            if group == coord:
+                local = (points - lo)[:, ::-1]
+                if np.any(after[tuple(local.T)] != 0):
+                    raise PreconditionsChanged("background allocation preimage changed during staging")
+                after[tuple(local.T)] = np.uint64(atom)
+        name = "_".join(map(str, coord))
+        before_path, after_path = payload / ("before-" + name + ".npy"), payload / ("after-" + name + ".npy")
+        np.save(before_path, before)
+        np.save(after_path, after)
+        chunk_metadata.append({"lo": lo.tolist(), "hi": hi.tolist(),
+                               "before": str(before_path.relative_to(path)),
+                               "after": str(after_path.relative_to(path))})
+        files.append(_stage_file(path, after_path, data_dir / "chunks" / (name + ".npy"), "7e"))
+        slices = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
+        staged_volume[slices] = after.transpose(2, 1, 0)[..., None]
+    for source in atomic.rglob("*"):
+        if source.is_file() and source.name != "info":
+            files.append(_stage_file(path, source, data_dir / "atomic" / source.relative_to(atomic), "7e"))
+
+    # Count each face once. Existing and new endpoints remain in separate
+    # roots, so these stored edges are inactive until a native merge.
+    contacts = {}
+    shape = np.asarray(volume.volume_size, np.int64)
+    for point, atom in point_atom.items():
+        p = np.asarray(point, np.int64)
+        for axis in range(3):
+            for direction in (-1, 1):
+                q = p.copy()
+                q[axis] += direction
+                if np.any(q < 0) or np.any(q >= shape):
+                    continue
+                key = tuple(map(int, q))
+                other = point_atom.get(key)
+                if other is not None:
+                    if point >= key:
+                        continue
+                else:
+                    lo, _, values = chunks[tuple(map(int, q // chunk_size))]
+                    other = int(values[tuple((q - lo)[::-1])])
+                if not other or other == atom:
+                    continue
+                pair = tuple(sorted((atom, other)))
+                contacts[pair] = contacts.get(pair, 0) + 1
+    additions = {}
+    for (a, b), area in sorted(contacts.items()):
+        ac = tuple(map(int, cg.get_chunk_coordinates(np.uint64(a))))
+        bc = tuple(map(int, cg.get_chunk_coordinates(np.uint64(b))))
+        if ac == bc:
+            additions.setdefault(ac, {}).setdefault(EDGE_TYPES.in_chunk, []).append((a, b, area))
+        else:
+            additions.setdefault(ac, {}).setdefault(EDGE_TYPES.between_chunk, []).append((a, b, area))
+            additions.setdefault(bc, {}).setdefault(EDGE_TYPES.between_chunk, []).append((b, a, area))
+    staged_edges = payload / "edges"
+    staged_edges.mkdir()
+    for coord, kinds in sorted(additions.items()):
+        existing_path = data_dir / "edges" / ("edges_" + "_".join(map(str, coord)) + ".proto.zst")
+        current = (get_chunk_edges("file://" + str(data_dir / "edges"), [np.asarray(coord)])
+                   if existing_path.exists() else {kind: Edges([], []) for kind in EDGE_TYPES})
+        for kind, entries in kinds.items():
+            pairs = np.asarray([(a, b) for a, b, _ in entries], np.uint64)
+            areas = np.asarray([area for _, _, area in entries], np.float32)
+            current[kind] = current[kind] + Edges(pairs[:, 0], pairs[:, 1],
+                affinities=np.asarray(internal_affinity(areas), np.float32), areas=areas)
+        put_chunk_edges("file://" + str(staged_edges), np.asarray(coord), current, 3)
+    for source in staged_edges.iterdir():
+        files.append(_stage_file(path, source, data_dir / "edges" / source.name, "7c"))
+    cells = {"7b": [_cell(atom, "Parent", l2, timestamp) for atom, l2 in zip(atoms, l2s)],
+             "7d": [item for atom, l2, root in zip(atoms, l2s, roots)
+                    for item in (_cell(l2, "Child", [atom], timestamp),
+                                 _cell(l2, "Parent", root, timestamp),
+                                 _cell(root, "Child", [l2], timestamp))]}
+    lock_roots, root_timestamps, l2 = neighbour_state
+    data = {"version": 1, "kind": "background_allocation", "state": "prepared",
+            "operation_id": str(operation), "old_atom": 0, "new_atoms": atoms,
+            "allocation_roots": roots, "allocation_l2": l2s,
+            "allocation_counts": [len(points) for _, points in groups],
+            "roots": sorted(set(lock_roots) | set(roots)), "lock_roots": lock_roots,
+            "root_timestamps": root_timestamps, "l2": l2, "root": 0, "parent": 0,
+            "reason": "manual_background", "t1": timestamp.isoformat(),
+            "t2": following.isoformat(), "markers": [], "cells": cells, "files": files,
+            "generation": str(generation.relative_to(path)), "generation_hashes": generation_hashes,
+            "chunks": chunk_metadata, "replay_count": 0}
+    _fsync_tree(path)
+    journal = Journal(path, data)
+    journal.save()
+    return journal
+
+
+def allocate_background(cg, voxels_xyz, *, data_dir="/data", max_seconds=None, bind_operation=None):
+    """Publish singleton objects for the given background XYZ voxels.
+
+    ``bind_operation`` must durably record the provided operation id before
+    this function stages or publishes any data. Callers coordinate the whole
+    edit separately; the mutation lock here serializes refinement publications.
+    """
+    from supervoxel_history import load_atom_tables
+    install_lock_ownership_fix()
+    if cg.cache is not None:
+        raise ValueError("Background allocation requires a fresh ChunkedGraph")
+    started = time.monotonic()
+    def check_budget():
+        if max_seconds is not None and time.monotonic() >= started + max_seconds:
+            from supervoxel_paint import PaintError
+            raise PaintError("deadline", "The paint deadline expired during background allocation.")
+    with mutation_lock(data_dir):
+        check_budget()
+        _recover_locked(cg, data_dir)
+        if any(journal.state == "verify_failed" for journal in journals(data_dir)):
+            raise RefinementError("supervoxel refinement awaiting repair; new publications are deferred")
+        volume = _volume(data_dir)
+        groups, chunks, neighbours = _allocation_inputs(cg, voxels_xyz, volume)
+        before = _allocation_neighbours(cg, neighbours)
+        operation = cg.client.create_operation_id()
+        if bind_operation is not None:
+            bind_operation(str(operation))
+        locked, journal = [], None
+        try:
+            if before[0]:
+                acquired, locked = _unwrapped_lock(cg.client, before[0], operation)
+                if not acquired or set(map(int, locked)) != set(before[0]):
+                    raise PreconditionsChanged("Cannot acquire all allocation neighbour root locks")
+                _renew(cg.client, locked, operation)
+            if _allocation_neighbours(cg, neighbours) != before:
+                raise PreconditionsChanged("Allocation neighbour roots changed before locking")
+            if set(before[0]) & fenced_roots(data_dir):
+                raise RefinementError("allocation neighbour is fenced pending repair")
+            check_budget()
+            tables = load_atom_tables(data_dir)
+            atoms, l2s, roots = _allocation_ids(cg, groups, tables)
+            journal = _stage_allocation(cg, groups, chunks, atoms, l2s, roots, before,
+                                        operation, data_dir, volume)
+            fixture_fault("prepared", data_dir, operation_id=str(operation))
+            journal.transition("fenced")
+            fixture_fault("fenced", data_dir, operation_id=str(operation))
+            if len(locked):
+                _renew(cg.client, locked, operation)
+            _validate_allocation_preconditions(cg, journal.data)
+            # The durable payload may be staged for a long time. Re-read the
+            # selected voxels under the mutation lock immediately before any
+            # publication; no nonzero preimage is ever overwritten.
+            fixture_fault("allocation-before-preimage", data_dir, operation_id=str(operation))
+            _allocation_inputs(cg, voxels_xyz, _volume(data_dir))
+            check_budget()
+            journal.transition("publishing")
+            publish_journal(journal, PublicationStore(cg, journal, data_dir),
+                            renew=lambda: _renew(cg.client, locked, operation) if len(locked) else None,
+                            data_dir=data_dir)
+            fixture_fault("allocation-published", data_dir, operation_id=str(operation))
+            # Native undo reconstructs a merge at log time minus 100 ms. Delay
+            # the caller's first merge until the allocation is visible then.
+            ready = datetime.fromisoformat(journal.data["t1"]) + timedelta(milliseconds=101)
+            while datetime.now(timezone.utc) < ready:
+                check_budget()
+                time.sleep(min(.02, max(0., (ready - datetime.now(timezone.utc)).total_seconds())))
+            return AllocationResult(str(operation), atoms, roots, ready.isoformat())
+        except BaseException as error:
+            if journal is not None and journal.state in ("prepared", "fenced"):
+                try:
+                    journal.abort()
+                except Exception as abort_error:
+                    error.add_note(f"Allocation abort cleanup failed: {abort_error!r}")
+                    if not getattr(journal, "abort_fence_lifted", False):
+                        raise error from abort_error
+            if (journal is not None and journal.state in ("publishing", "published", "verified")
+                    and isinstance(error, Exception)):
+                try:
+                    _recover_locked(cg, data_dir)
+                except Exception as recovery_error:
+                    raise RefinementError(f"Allocation operation {operation} awaits recovery: {recovery_error}") from recovery_error
+                raise RefinementError(f"Allocation operation {operation} recovered after publication error: {error}") from error
+            raise
+        finally:
+            _release(cg.client, locked, operation)
+
+
 def refine(cg, requests, *, grid_xyz=(16, 16, 16), reason="same_supervoxel", data_dir="/data", max_seconds=None,
-           whole_atom=False):
+           whole_atom=False, bind_operation=None):
     from supervoxel_history import load_atom_tables
     install_lock_ownership_fix()
     if cg.cache is not None:
@@ -1204,6 +1593,10 @@ def refine(cg, requests, *, grid_xyz=(16, 16, 16), reason="same_supervoxel", dat
                     _renew(cg.client, locked, operation)
                     if count <= 1:
                         break
+                    # The caller must persist this binding before a journal can
+                    # publish. An absent journal means this intent never staged.
+                    if bind_operation is not None:
+                        bind_operation(atom, str(operation))
                     new = _allocate(cg, snapshot, tables, count)
                     _renew(cg.client, locked, operation)
                     journal = _stage(cg, snapshot, pieces, new, tables, operation, reason, grid_xyz, data_dir)
@@ -1226,6 +1619,10 @@ def refine(cg, requests, *, grid_xyz=(16, 16, 16), reason="same_supervoxel", dat
                     result.count += 1
                     result.operation_ids.append(str(operation))
                     result.new_ids[atom] = list(map(int, new))
+                    if "claim_vox" in request:
+                        positions = np.asarray(request["claim_vox"], dtype=np.int64)
+                        labels = np.unique(pieces[tuple(positions.T)])
+                        result.claimed_ids[atom] = [int(new[int(label) - 1]) for label in labels]
                     break
                 except BaseException as error:
                     # Nothing visible has changed before publishing. Any failure,

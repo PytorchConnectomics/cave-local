@@ -145,6 +145,11 @@ lock-delay paths through the first `_write` persistence gate. Each report must
 distinguish passed, failed and pending cases. The older svsplit report alone
 does not establish paint acceptance.
 
+The `pd` and `pe` verifier cases reflect service behavior already present at
+the run's starting revision: a valid painted seam may complete with a verified
+seam journal and native undo/redo, and paint discarded outside the target can
+yield `empty_label`. Both cases still check the associated graph outcome.
+
 The PCG image now overlays the exact PyChunkedGraph fork revision in
 `upstream.lock.json`; tests must use the image build key computed from this
 candidate's lock and Dockerfiles. Re-run all supervoxel unit files and the new
@@ -152,6 +157,23 @@ paint files in that image, followed by the complete fresh acceptance. Old image
 results do not qualify the fork. Timing observations are fixture measurements,
 not production latency guarantees. This server gate does not test the separate
 cave-seg-bio paint UI.
+
+Manual paint version 2 is an experimental, incomplete contract. Paint verifier
+case `pm` is a limited erase, background-add and undo/redo smoke test; `pmr`
+checks selected refusals, `pn` publication-crash state, and `po` an edit before
+the response. Passing these cases does not qualify the feature. A full disposable acceptance must exercise
+the single-supervoxel background allocation and explicit multi-edge native
+spikes, exact-mask erase and add from objects and background, chunk-face and
+disconnected cases, native undo/redo, mesh bounds, refusals, and the existing
+svsplit and version-1 paint cases. It also needs concurrent native edits,
+serialised manual edits, failure and restart state queries, and the edit after
+the final native operation but before the response. Verify witness roles and
+unwitnessed successors, including multiple target-witness roots after add.
+Crash tests must verify publication ids and step statuses after refinement and
+allocation publication and after native commit before the record update, plus
+allocation fence/publish recovery and `bin/cave svsplit repair`. Record each
+case actually run and each missing case with its reason; do not infer acceptance
+from unit tests or from the older verifier. See the [draft manual contract](operations.md#manual-paint-experimental-contract-incomplete).
 
 Actual first and subsequent Copybara migrations, preserving public-side
 community files, executable modes and no-op behavior require the separate

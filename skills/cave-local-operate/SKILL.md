@@ -97,3 +97,9 @@ Neither state proves that no graph rows changed, even if the diagnostic
 partition matches the pre-cut partition. Retain optional `paint_record_state`
 response diagnostics; never delete these records or clear locks by hand.
 Disabling paint retains recovery.
+
+Manual paint version 2 remains experimental and incomplete. Its [intended
+state and client contract](../../docs/operations.md#manual-paint-experimental-contract-incomplete)
+is for disposable testing only; do not enable it on real volumes. Preserve
+manual records and publication journals when investigating a failure. Record
+what was actually tested; version-1 paint acceptance does not qualify it.

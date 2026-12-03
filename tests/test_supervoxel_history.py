@@ -205,6 +205,21 @@ def test_repeated_refinement_ancestry_and_sparse_roundtrip(tmp_path):
     np.testing.assert_array_equal(history.ancestors_at([103, 200, 0], 0, tables), [100, 200, 0])
 
 
+def test_background_lineage_maps_before_creation_to_zero_without_retiring_background(tmp_path):
+    legacy(tmp_path)
+    row = atom_row(400, 0)
+    staged = history.stage_generation(tmp_path, new_index_rows=[row],
+                                      new_bounds_rows=[box(row)], new_initial_roots=[10400],
+                                      new_lineage_rows=[(400, 0, 1000, 'allocation')])
+    tables = history.publish_generation(staged, tmp_path)
+    assert 0 not in tables.retired
+    assert history.ancestor_at(400, 999, tables) == 0
+    assert history.ancestor_at(400, 1000, tables) == 400
+    np.testing.assert_array_equal(history.ancestors_at([400, 0], 999, tables), [0, 0])
+    np.testing.assert_array_equal(history.current_descendants(0, tables), [0])
+    np.testing.assert_array_equal(history.current_descendants(400, tables), [400])
+
+
 @pytest.mark.parametrize('with_lineage', [False, True])
 def test_large_current_root_batch_skips_lineage_search(tmp_path, monkeypatch, with_lineage):
     tables = legacy(tmp_path)

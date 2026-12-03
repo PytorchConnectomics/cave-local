@@ -18,19 +18,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def validate_paint_config(paint):
     """Validate operational limits without silently accepting mistyped fields."""
-    from supervoxel_paint import PAINT_LIMITS
-    if not isinstance(paint, dict) or type(paint.get('enabled', False)) is not bool:
+    from supervoxel_paint import PAINT_LIMITS, MANUAL_LIMITS
+    if (not isinstance(paint, dict) or type(paint.get('enabled', False)) is not bool
+            or type(paint.get('manual_enabled', False)) is not bool):
         raise ValueError('supervoxel_split.paint must be an object with a boolean enabled field')
-    if set(paint) - (set(PAINT_LIMITS) | {'enabled'}):
+    if set(paint) - (set(PAINT_LIMITS) | set(MANUAL_LIMITS)):
         raise ValueError('Unknown supervoxel_split.paint option')
-    result = {**PAINT_LIMITS, 'enabled': False, **paint}
+    result = {**PAINT_LIMITS, **MANUAL_LIMITS, **paint}
     box = result['max_box_voxels']
     if (not isinstance(box, (list, tuple)) or len(box) != 3
             or any(type(value) is not int or value <= 0 for value in box)):
         raise ValueError('supervoxel_split.paint.max_box_voxels needs three positive XYZ integers')
     real_limits = {'max_radius_nm', 'max_cut_distance_nm', 'max_seconds'}
     for name, value in result.items():
-        if name in {'enabled', 'max_box_voxels'}:
+        if name in {'enabled', 'manual_enabled', 'max_box_voxels'}:
             continue
         if name in real_limits:
             valid = type(value) in (int, float) and math.isfinite(value) and value > 0
@@ -49,7 +50,7 @@ def enable_fixture_paint(meta):
     split = meta.setdefault('supervoxel_split', {})
     split['enabled'] = True
     split.setdefault('grid_xyz', [4, 4, 4])
-    split['paint'] = validate_paint_config({**split.get('paint', {}), 'enabled': True})
+    split['paint'] = validate_paint_config({**split.get('paint', {}), 'enabled': True, 'manual_enabled': True})
 
 
 def validate_manifest(meta):
@@ -212,7 +213,10 @@ def create(manifest, dest, source_dir=None, project_name=None, paint=False):
     for name in ('sitecustomize.py', 'wsgi.py', 'celery_app.py', 'local_mesh.py', 'source_label_policy.py',
                  'supervoxel_split.py', 'supervoxel_refine.py', 'supervoxel_history.py',
                  'supervoxel_service.py', 'supervoxel_paint.py', 'supervoxel_paint_service.py',
-                 'supervoxel_paint_history.py', 'database_connections.py', 'segmentation_metadata.py'):
+                 'supervoxel_paint_history.py', 'supervoxel_manual_state.py',
+                 'supervoxel_manual_view.py', 'supervoxel_manual_planning.py',
+                 'supervoxel_manual_projection.py', 'supervoxel_manual_service.py',
+                 'database_connections.py', 'segmentation_metadata.py'):
         shutil.copyfile(ROOT / 'scripts' / name, dest / 'scripts' / name)
     shutil.copyfile(ROOT / 'scripts/ingest_segmentation_iteration.py', dest / 'scripts/ingest.py')
     for name in ('empty.ini', 'pcg.py', 'common.py'):

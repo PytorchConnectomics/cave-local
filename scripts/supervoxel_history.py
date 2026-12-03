@@ -56,7 +56,9 @@ class AtomTables:
 
     @functools.cached_property
     def retired(self) -> frozenset[int]:
-        return frozenset(map(int, self.lineage['old']))
+        # Zero denotes the background before an allocation; it is not an atom
+        # and is never retired by allocating a component.
+        return frozenset(int(value) for value in self.lineage['old'] if value != 0)
 
     @functools.cached_property
     def latest_t1_ms(self):
@@ -100,7 +102,7 @@ def validate_atom_tables(tables: AtomTables) -> AtomTables:
     times = {}
     for row in lineage:
         child, parent = int(row['new']), int(row['old'])
-        if child not in id_set or parent not in id_set:
+        if child not in id_set or (parent != 0 and parent not in id_set):
             raise ValueError('lineage endpoints must exist in atom_index')
         if child == parent:
             raise ValueError('lineage cannot map an atom to itself')
@@ -405,6 +407,10 @@ def ancestors_at(atoms, timestamp, tables=None, data_dir='/data') -> np.ndarray:
 
 def current_descendants(atom, tables=None, data_dir='/data') -> np.ndarray:
     tables = load_atom_tables(data_dir) if tables is None else tables
+    # Background is not a single retired atom: independent allocations may
+    # have parent zero but are not all descendants of one selectable object.
+    if int(atom) == 0:
+        return np.array([0], np.uint64)
     children = {}
     for row in tables.lineage:
         children.setdefault(int(row['old']), []).append(int(row['new']))

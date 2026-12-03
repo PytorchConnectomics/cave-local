@@ -7,6 +7,13 @@ from pathlib import Path
 from flask import g, has_request_context, jsonify
 
 
+class ManualEditError(RuntimeError):
+    """Unexpected manual-edit failure with its durable reconciliation state."""
+    def __init__(self, message, state):
+        super().__init__(message)
+        self.paint_edit_state = state
+
+
 def configuration(path='/workspace/deployment.json'):
     file = Path(path)
     return json.loads(file.read_text()) if file.exists() else {}
@@ -84,7 +91,13 @@ def attach(app, data_dir='/data'):
     from supervoxel_paint import PaintError
 
     def paint_error(error):
-        return jsonify({'error': str(error), 'paint_refusal': error.as_dict()}), 400
+        value = {'error': str(error), 'paint_refusal': error.as_dict()}
+        if getattr(error, 'paint_edit_state', None) is not None:
+            value['paint_edit_state'] = error.paint_edit_state
+        return jsonify(value), 400
+
+    def manual_error(error):
+        return jsonify({'error': str(error), 'paint_edit_state': error.paint_edit_state}), 500
 
     def unavailable(error):
         response = jsonify({'code': 503, 'message': str(error)})
@@ -95,6 +108,7 @@ def attach(app, data_dir='/data'):
     app.register_error_handler(PublicationBusy, unavailable)
     app.register_error_handler(RefinementError, unavailable)
     app.register_error_handler(PaintError, paint_error)
+    app.register_error_handler(ManualEditError, manual_error)
     # PCG's v1 and legacy blueprints register their own Exception handler. It
     # wins over Flask's app handlers and calls this shared function, otherwise
     # converting every non-PCG exception to 500. Handle only errors that escape
@@ -106,6 +120,8 @@ def attach(app, data_dir='/data'):
         def unhandled(error):
             if isinstance(error, PaintError):
                 return paint_error(error)
+            if isinstance(error, ManualEditError):
+                return manual_error(error)
             if isinstance(error, (PublicationBusy, RefinementError)):
                 return unavailable(error)
             return native_unhandled(error)
@@ -116,8 +132,16 @@ def attach(app, data_dir='/data'):
     def refinement_headers(response):
         # Native common handlers convert LockingError into InternalServerError.
         # The post-lock wrapper marks this request so the HTTP status remains 503.
-        if getattr(g, 'svsplit_fenced', False):
+        if getattr(g, 'svsplit_fenced', False) and getattr(g, 'paint_manual_record', None) is None:
             response = unavailable('supervoxel refinement in progress or awaiting repair')
+        if hasattr(g, 'paint_manual_response') and response.status_code < 400:
+            response.set_data(json.dumps(g.paint_manual_response))
+            response.mimetype = 'application/json'
+            # The native split route may already have compressed and tagged
+            # its placeholder response. This replacement is uncompressed and
+            # has different content, so none of those headers still apply.
+            for name in ('Content-Encoding', 'ETag', 'Content-MD5', 'Digest', 'Content-Range'):
+                response.headers.pop(name, None)
         response.headers['X-Cave-Svsplit-Epoch'] = str(getattr(g, 'svsplit_read_epoch', read_epoch(data_dir)))
         count = getattr(g, 'svsplit_refined', 0)
         if count:
@@ -129,6 +153,12 @@ def attach(app, data_dir='/data'):
                 response.headers['X-Cave-Paint-Dropped'] = str(g.paint_dropped)
             response.headers['X-Cave-Paint-Record'] = str(g.paint_operation)
             response.headers['X-Cave-Paint-Elapsed-Seconds'] = str(round(g.paint_elapsed, 6))
+        if getattr(g, 'paint_manual_record', None) is not None:
+            # A failed state read cannot establish the refinement count.
+            if hasattr(g, 'svsplit_refined'):
+                response.headers['X-Cave-Supervoxels-Refined'] = str(count)
+            response.headers['X-Cave-Paint-Record'] = str(g.paint_manual_record)
+            response.headers['X-Cave-Paint-Elapsed-Seconds'] = str(round(g.paint_manual_elapsed, 6))
         if hasattr(g, 'paint_record_state') and response.is_json:
             value = response.get_json()
             value['paint_record_state'] = g.paint_record_state

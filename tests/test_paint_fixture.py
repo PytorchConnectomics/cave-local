@@ -33,6 +33,17 @@ def test_paint_geometry_preserves_old_targets_and_has_the_intended_contacts(vari
     assert label(neck)[1] == 2
     assert label(np.isin(painted, [1501, 1502]))[1] == 2
     assert label(np.isin(painted, [1503, 1504]))[1] == 2
+    manual = geometry['manual_smoke']
+    assert int(painted[tuple(manual['erase_vox'][::-1])]) == 1601
+    assert int(painted[tuple(manual['erase_remainder_vox'][::-1])]) == 1601
+    assert int(painted[tuple(manual['target_vox'][::-1])]) == 1602
+    assert int(painted[tuple(manual['smoke_erase_vox'][::-1])]) == 1601
+    assert int(painted[tuple(manual['publication_erase_vox'][::-1])]) == 1602
+    assert np.all(painted[50:54, 16:24, 18:26] == 1603)
+    assert int(painted[tuple(manual['background_vox'][::-1])]) == 0
+    adjacent = list(manual['background_vox'])
+    adjacent[0] -= 1
+    assert int(painted[tuple(adjacent[::-1])]) == 1602
     fake = geometry['fake_edge']
     for point, fragment in zip(fake['near_sources_vox'] + fake['near_sinks_vox'], fake['near_labels']):
         assert int(painted[tuple(point[::-1])]) == fragment
@@ -51,6 +62,7 @@ def test_generated_paint_manifest_and_expected_geometry_are_self_contained(tmp_p
     assert manifest['atom_policy'] == 'agglomerated_supervoxels'
     assert manifest['supervoxel_split']['enabled']
     assert manifest['supervoxel_split']['paint']['enabled']
+    assert manifest['supervoxel_split']['paint']['manual_enabled']
     expected = json.loads((directory / 'expected.json').read_text())
     geometry = expected['paint_geometry']
     with np.load(directory / 'agglomeration.npz') as data:

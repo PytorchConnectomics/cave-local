@@ -75,6 +75,61 @@ def _seeds(values, mask, name):
     return sorted(set(map(tuple, values)))
 
 
+def mask_pieces(mask_zyx, claim_vox):
+    """Partition an atom into six-connected claimed and unclaimed pieces.
+
+    ``claim_vox`` contains local ZYX coordinates inside the atom. Return the
+    dense piece image, piece count and the piece labels belonging to the claim.
+    """
+    mask = _mask(mask_zyx)
+    claim = _seeds(claim_vox, mask, "claim_vox")
+    labels = mask.astype(np.uint8)
+    labels[tuple(np.asarray(claim, dtype=np.int64).T)] = 2
+    pieces, count = _components(labels)
+    claimed = sorted(set(int(pieces[point]) for point in claim))
+    return pieces, count, claimed
+
+
+def background_components(voxels_xyz, chunk_xyz):
+    """Group painted background XYZ coordinates by chunk and six-connectivity.
+
+    The sparse traversal is bounded by the number of painted voxels, including
+    for components separated by a very large empty region. The order of chunks,
+    components and coordinates is deterministic.
+    """
+    chunk = _xyz(chunk_xyz, "chunk_xyz", integral=True, positive=True)
+    points = np.asarray(voxels_xyz)
+    if points.size == 0:
+        return []
+    if (points.ndim != 2 or points.shape[1] != 3 or points.dtype.kind not in "iu"
+            or np.any(points < 0)):
+        raise ValueError("voxels_xyz must be nonnegative integer XYZ coordinates")
+    groups = defaultdict(set)
+    for point in points:
+        coord = tuple(map(int, point))
+        groups[tuple(map(int, point // chunk))].add(coord)
+    output = []
+    for chunk_coord in sorted(groups):
+        remaining = groups[chunk_coord]
+        while remaining:
+            seed = min(remaining)
+            remaining.remove(seed)
+            pending, component = [seed], []
+            while pending:
+                point = pending.pop()
+                component.append(point)
+                for axis in range(3):
+                    for step in (-1, 1):
+                        adjacent = list(point)
+                        adjacent[axis] += step
+                        adjacent = tuple(adjacent)
+                        if adjacent in remaining:
+                            remaining.remove(adjacent)
+                            pending.append(adjacent)
+            output.append((chunk_coord, np.asarray(sorted(component), dtype=np.int64)))
+    return output
+
+
 def seeded_pieces(mask_zyx, source_vox, sink_vox, spacing_nm):
     """Watershed of negative physical EDT with two groups of local ZYX seeds.
 

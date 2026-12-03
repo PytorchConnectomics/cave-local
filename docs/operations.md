@@ -268,6 +268,14 @@ message remains in effect. Disabling new refinements keeps history translation,
 publication barriers and recovery active for an installation with refinement
 data. Identical opposing seed voxels are rejected.
 
+The pinned PCG fork has a known native split failure after refinement: a later
+cut across a chunk face can reuse an obsolete ancestor and fail while rebuilding
+connectivity. This can affect existing refined deployments as well as new ones.
+There is no tested repair for those graphs in this package; retain the graph and
+its journals for investigation. `svsplit repair` recovers interrupted
+publications and does not fix this native hierarchy defect. Do not enable manual
+paint on real data while this remains unresolved.
+
 Each deployment serializes refinements with `data/supervoxel_splits/.lock`.
 Before publication it also locks **every affected root**, including a neighbour
 across a chunk face that a previous native split put in a different root. The
@@ -458,6 +466,9 @@ integers. The parent `supervoxel_split.max_atoms` bounds refinements.
 | Setting | Default | Unit or scope |
 |---|---|---|
 | `enabled` | `false` | Paint gate; requires the parent gate too. |
+| `manual_enabled` | `false` | Reserved manual-paint gate; the version-2 service is incomplete and must not be used on real data. |
+| `max_other_objects` | 8 | Planned maximum distinct foreign roots in one manual add. |
+| `max_edit_operations` | 32 | Planned maximum native operations in one manual edit. |
 | `max_radius_nm` | 500 | Stroke radius in nm. |
 | `max_stroke_points` | 256 | Points per stroke. |
 | `max_paint_voxels` | 200000 | Painted voxel count. |
@@ -542,3 +553,104 @@ reported its error. A confirmed native `SUCCESS` can be finalized immediately.
 Repair remains available after the
 feature is disabled if provenance is retained. Do not delete pending records
 or manually clear native locks.
+
+## Manual paint (experimental contract, incomplete)
+
+Manual paint version 2 is under development. Its route, background allocation,
+recovery and client integration have not completed live acceptance. Do not
+enable or use it on real data; the description below is the intended contract
+for implementation and review, not a claim that these requests work yet.
+`manual_enabled` defaults to false and requires both refinement and painted-cut
+gates. The generated `--paint` fixture opts into the experimental flag for
+isolated testing only.
+
+One Apply targets one current root and contains strokes for one mode, `add` or
+`erase`. The intended split-route body is:
+
+```json
+{"paint":{"version":2,"mode":"add","target":"12345",
+          "anchor_nm":[100,200,300],
+          "strokes":[{"points_nm":[[100,200,300]],"radius_nm":30}]}}
+```
+
+Add transfers painted voxels from foreign objects and background to the
+target; disconnected paint is allowed and its no-contact merge is reported.
+Erase detaches target voxels as fragments, never as background, and must leave
+some target voxels. Refinement changes the atomic partition without changing
+membership. Background allocation creates new, initially separate objects;
+native merges then attach them. The same stroke and request limits as version 1
+apply, plus `max_other_objects` and `max_edit_operations` above. A state query
+uses `{"paint":{"version":2,"state_of":"RECORD_ID"}}` with no other fields.
+
+The intended success response carries `operation_ids`,
+`refinement_operation_ids`, `remainder_root_ids`, `fragment_root_ids`,
+`allocated_root_ids`, `remainders`, `target_root_id`, `new_root_ids`, voxel
+counts and, for add, `no_contact_edges`. It also carries the same `roots` and
+`remainders` calculated by the state query. Those roles are based on recorded
+voxel witnesses: target remainder roots hold target witnesses; foreign
+remainder roots hold foreign witnesses unless already in a target remainder;
+painted roots hold fully painted supervoxels. These sets can overlap. A later
+edit can create successors with no witness; those are reported separately in
+`other_successor_root_ids`, without a claim about their contents. The contract
+does not promise that every current remainder has a witness after another edit.
+`remainders` chooses, for each target-witness root, its witness nearest the
+anchor, or nearest the paint when no anchor was sent. Entries are sorted by
+distance to the anchor when present, then root id; without an anchor they are
+sorted by root id.
+
+After a failure following record creation, the intended `paint_edit_state`
+reports those roles, lineage replacements, pending voxels, failed and remaining
+steps, and applied and ambiguous native operation ids. A `state_error` contains
+the record id and asks the client to retry the state query. The write-ahead
+record binds each publication id before staging and each native operation id
+before its first row write. Refinement and allocation ids and step statuses
+are determined from the record and publication journals; native outcomes are
+determined from the record and PCG operation log. A crash after publication or
+native commit therefore needs no client reconstruction of roles. Partial
+changes are reported, not automatically rolled back.
+
+The experimental implementation projects the pre-edit active graph and writes
+planned refinement, allocation, split and merge steps into the record before
+publication. `remaining_steps` counts planned steps whose durable journal or
+native log does not yet show completion; an ambiguous native operation remains
+in that count. A verified publication counts as complete even if the process
+exits before recording its result. Older records without a sealed plan return
+`null` for an unfinished edit because their future operation count is unknown.
+The server refuses before merging if the projected and observed node counts
+differ. After a plan mismatch, `failed_step` is `plan-mismatch` and
+`remaining_steps` is `null`, because the required work is unknown. These
+behaviors still require the full disposable acceptance described in the testing guide.
+
+Manual edits and version-1 painted cuts share a deployment-wide request lock.
+They wait for one another, and the wait counts against the request deadline;
+an expired request stops after acquiring the lock and before graph work.
+
+### Intended client reconciliation and controls
+
+The separate cave-seg-bio work is to replace the paint controls with one row:
+`Tool [Points | Scribble | Paint]`, colour (`W` swaps), radius minus/plus,
+stroke undo, Clear and Apply. Points uses the viewer's two multicut groups;
+Scribble uses red to keep and blue to cut with version 1; Paint uses red to add
+and blue to erase with version 2. Paint strokes of both colours must be applied
+one colour at a time. The three selected-segment actions become a `Selected`
+menu; `Undo last edit` and `Edits` remain. Brush undo, clearing, radius,
+refusal markers and the cut-paint layer are shared. The future client sends the
+item's anchor and uses `paint_manual` from init to disable unavailable Paint.
+
+For success and failure alike, replace selected roots using `roots.replaced`.
+Follow a target remainder only: use `target_root_id` if it is a single target
+remainder, otherwise use the anchor's current root if it is among the target
+remainder roots, otherwise use `remainders[0]` and re-anchor at its point.
+This also applies after an add: another edit may have produced multiple target
+witness roots. Never automatically follow a root that appears only as painted,
+fragment or other successor. Select other successors for inspection and offer
+"Follow selected instead"; show unjoined painted roots, no-contact markers,
+the failed step and pending voxel count as applicable.
+
+Each native operation id is an ordinary undo/redo unit. Group undo runs ids in
+reverse order, stops at the first refusal and reports the ids already undone;
+redo runs forward. With no intervening edit to affected roots, undo restores
+segmented membership, but allocated background stays as separate objects and
+refinements persist. Undo before further edits to the same objects. After other
+edits, native undo may be refused or yield a different membership, so inspect
+the result; the exact pre-edit membership is not promised.
