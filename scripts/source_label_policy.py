@@ -7,19 +7,21 @@ import uuid
 from pathlib import Path
 
 import numpy as np
-from flask import g, request
+from flask import current_app, g, request
+from types import SimpleNamespace
 
 
 _PAINT_KEY = re.compile(rb'"(?:p|\\u0070)(?:a|\\u0061)(?:i|\\u0069)(?:n|\\u006[eE])(?:t|\\u0074)"')
+_GROW_KEY = re.compile(rb'"(?:g|\\u0067)(?:r|\\u0072)(?:o|\\u006[fF])(?:w|\\u0077)"')
 
 
-def _has_paint_key(raw):
-    """Recognize a top-level paint key without decoding an unbounded body.
+def _has_bounded_key(raw, pattern, literal):
+    """Recognize a top-level key without decoding an unbounded body.
 
     Ignore nested keys and string values. JSON's escaped spelling of the key
     must still receive the byte limit before the full JSON decoder runs.
     """
-    if b'"paint"' not in raw and b'\\u' not in raw:
+    if literal not in raw and b'\\u' not in raw:
         return False
     depth, start, escaped, key = 0, None, False, False
     for index, value in enumerate(raw):
@@ -29,7 +31,7 @@ def _has_paint_key(raw):
             elif value == 92:
                 escaped = True
             elif value == 34:
-                if depth == 1 and key and index - start <= 31 and _PAINT_KEY.fullmatch(raw[start:index + 1]):
+                if depth == 1 and key and index - start <= 31 and pattern.fullmatch(raw[start:index + 1]):
                     return True
                 start = None
             continue
@@ -48,6 +50,14 @@ def _has_paint_key(raw):
         elif depth == 1 and value in (44, 58):
             key = value == 44
     return False
+
+
+def _has_paint_key(raw):
+    return _has_bounded_key(raw, _PAINT_KEY, b'"paint"')
+
+
+def _has_grow_key(raw):
+    return _has_bounded_key(raw, _GROW_KEY, b'"grow"')
 
 
 @contextlib.contextmanager
@@ -87,6 +97,77 @@ def source_label_index(data_dir='/data'):
         from supervoxel_history import load_atom_tables
         return load_atom_tables(directory).index
     return np.load(directory / 'atom_index.npy', mmap_mode='r', allow_pickle=False)
+
+
+def manual_split(table_id, spec, body, *, data_dir='/data', started=None):
+    """Adapt manual responses to the existing PCG split route wrapper."""
+    from pychunkedgraph.app import app_utils
+    from supervoxel_manual_service import get_manual_state, run_manual
+    from supervoxel_paint import (MANUAL_LIMITS, PAINT_LIMITS, PaintError,
+                                  check_deadline, parse_manual_paint, rasterize_manual)
+    from supervoxel_service import ManualEditError, fixture_configuration
+    started = time.monotonic() if started is None else started
+    options = spec.get('supervoxel_split', {})
+    limits = {**PAINT_LIMITS, **MANUAL_LIMITS, **options.get('paint', {})}
+    paint = parse_manual_paint(body, limits)
+    if not options.get('enabled') or not limits['enabled'] or not limits['manual_enabled']:
+        raise PaintError('disabled', 'Manual paint is disabled for this deployment.')
+    if table_id != spec.get('graph_id'):
+        raise PaintError('bad_target', 'Manual paint metadata belongs to another graph.')
+    if request.args.get('mincut', 'true').lower() not in ('true', '1'):
+        raise PaintError('limit', 'Painted requests require mincut=true.')
+    if spec.get('test_fixture'):
+        limits.update(fixture_configuration(data_dir).get('paint_limits', {}))
+    deadline = started + limits['max_seconds']
+    check_deadline(deadline)
+    if paint.state_of is None:
+        voxels = rasterize_manual(paint, spec['resolution_nm_xyz'], spec['shape_xyz'], limits, deadline)
+        if not len(voxels):
+            raise PaintError('empty_label', 'Paint must cover at least one voxel in the volume.')
+    try:
+        if paint.state_of is not None:
+            from supervoxel_paint_history import ManualJournal
+            path = ManualJournal(data_dir, {'request_id': paint.state_of}).path
+            if not path.exists() and not path.is_symlink():
+                raise PaintError('limit', 'Unknown manual paint record.')
+            try:
+                ManualJournal.open(data_dir, paint.state_of)
+                cg = app_utils.get_cg(table_id, skip_cache=True)
+                result = get_manual_state(cg, paint.state_of, spec, limits, data_dir=data_dir)
+            except Exception as error:
+                raise ManualEditError(str(error), {'record': paint.state_of, 'state_error': str(error)}) from error
+            payload = {'paint_edit_state': result}
+            record = paint.state_of
+        else:
+            cg = app_utils.get_cg(table_id, skip_cache=True)
+            user = getattr(g, 'auth_user', {})
+            user_id = user.get('id', getattr(current_app, 'user_id', None))
+            if user_id is None:
+                raise RuntimeError('Manual paint requires an authenticated user id')
+            payload, record = run_manual(cg, paint, voxels, spec, limits, str(user_id),
+                                         data_dir=data_dir, deadline=deadline)
+            g.svsplit_refined = payload.get('refined', 0)
+    except Exception as error:
+        state = getattr(error, 'paint_edit_state', None)
+        if state is not None:
+            g.paint_manual_record = state.get('record')
+            g.paint_manual_elapsed = time.monotonic() - started
+            steps = state.get('steps')
+            if isinstance(steps, list):
+                refinement_steps = [step for step in steps if step.get('kind') == 'refinement']
+                if not any(step.get('durable_status') in ('publishing', 'verify_failed')
+                           for step in refinement_steps):
+                    g.svsplit_refined = sum(step.get('durable_status') in ('published', 'verified', 'done')
+                                              for step in refinement_steps)
+            if not isinstance(error, PaintError) and not isinstance(error, ManualEditError):
+                raise ManualEditError(str(error), state) from error
+        raise
+    g.paint_manual_response = payload
+    g.paint_manual_record = record
+    g.paint_manual_elapsed = time.monotonic() - started
+    # The v1 blueprint expects native attributes and serializes them before
+    # after_request installs the complete manual response.
+    return SimpleNamespace(operation_id=0, new_root_ids=np.empty(0, np.uint64))
 
 
 def enabled_split(native, table_id, spec, data_dir='/data'):
@@ -226,8 +307,15 @@ def install(common):
         from supervoxel_paint import PAINT_LIMITS, PaintError
         started = time.monotonic()
         raw = request.get_data()
+        grow_body = _has_grow_key(raw)
         paint_body = _has_paint_key(raw)
-        if paint_body:
+        if grow_body:
+            from supervoxel_grow import GROW_LIMITS
+            maximum = spec.get('supervoxel_split', {}).get('grow', {}).get(
+                'max_request_bytes', GROW_LIMITS['max_request_bytes'])
+            if len(raw) > maximum:
+                raise PaintError('limit', 'Grow request exceeds max_request_bytes.')
+        elif paint_body:
             maximum = spec.get('supervoxel_split', {}).get('paint', {}).get(
                 'max_request_bytes', PAINT_LIMITS['max_request_bytes'])
             if len(raw) > maximum:
@@ -235,12 +323,17 @@ def install(common):
         try:
             body = json.loads(raw)
         except (ValueError, UnicodeError) as error:
-            if paint_body:
-                raise PaintError('limit', 'Paint request must be valid JSON.') from error
+            if grow_body or paint_body:
+                raise PaintError('limit', ('Grow' if grow_body else 'Paint') + ' request must be valid JSON.') from error
             return original_split(table_id)
         if not isinstance(body, dict):
             return original_split(table_id)
+        if 'grow' in body:
+            from supervoxel_grow import grow_split
+            return grow_split(table_id, spec, body, started=started)
         if 'paint' in body:
+            if isinstance(body['paint'], dict) and type(body['paint'].get('version')) is int and body['paint']['version'] == 2:
+                return manual_split(table_id, spec, body, started=started)
             from supervoxel_paint_service import painted_split
             return painted_split(original_split, table_id, spec, body, started=started)
         if spec.get('supervoxel_split', {}).get('enabled', False):

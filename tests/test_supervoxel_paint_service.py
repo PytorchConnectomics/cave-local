@@ -136,6 +136,17 @@ def test_expired_refinement_budget_does_not_read_or_publish_graph(monkeypatch, t
     assert not list(tmp_path.rglob('journal.json'))
 
 
+def test_expired_paint_lock_wait_stops_before_graph_access(monkeypatch, tmp_path):
+    import time
+    no_graph(monkeypatch)
+    app = Flask(__name__)
+    with app.test_request_context('/split', method='POST', json=body()):
+        with pytest.raises(PaintError) as caught:
+            paint_service.painted_split(None, 'paint_test', specimen(), body(),
+                                        data_dir=tmp_path, started=time.monotonic() - 1000)
+    assert caught.value.kind == 'deadline'
+
+
 def test_paint_cannot_bypass_check_with_mincut_false(monkeypatch, tmp_path):
     no_graph(monkeypatch)
     response = app_for(monkeypatch, specimen(), tmp_path).test_client().post('/split?mincut=false', json=body())

@@ -4,6 +4,7 @@ All graph changes still pass through native PCG operations or journaled
 supervoxel refinement. The solver wrapper returns the native edges unchanged.
 """
 from contextvars import ContextVar
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import functools
@@ -21,6 +22,132 @@ from supervoxel_paint import (PAINT_LIMITS, PaintError, check_deadline, closed_s
 
 active_paint = ContextVar('cave_active_paint', default=None)
 writing_paint = ContextVar('cave_writing_paint', default=None)
+active_manual = ContextVar('cave_active_manual', default=None)
+
+
+def active_manual_edges(cg, root):
+    """Current intra-L2 edges plus current atomic cross-chunk edge cells.
+
+    Chunk edge files retain cut edges, so filtering those files only by root
+    would include inactive cross edges after reconnection via another path.
+    """
+    leaves = np.asarray(cg.get_subgraph_leaves(np.uint64(root)), np.uint64)
+    if not len(leaves):
+        return []
+    parents = np.asarray(cg.get_parents(leaves), np.uint64)
+    if len(parents) != len(leaves):
+        raise PaintError('object_changed', 'Could not resolve current manual split parents.')
+    parent_by_atom = dict(zip(map(int, leaves), map(int, parents)))
+    stored = _pairs(cg.get_subgraph_edges(np.uint64(root)))
+    active = {edge for edge in stored if edge[0] in parent_by_atom and edge[1] in parent_by_atom
+              and parent_by_atom[edge[0]] == parent_by_atom[edge[1]]}
+    for layers in cg.get_atomic_cross_edges(np.unique(parents)).values():
+        for edges in layers.values():
+            active.update(edge for edge in _pairs(edges)
+                          if edge[0] in parent_by_atom and edge[1] in parent_by_atom)
+    return sorted(active)
+
+
+def validate_manual_split(operation, expected_root, claimed, expected_edges, *, data_dir='/data'):
+    """Recheck the complete claim boundary while the native root lock is held."""
+    from supervoxel_history import load_atom_tables
+    cg = operation.cg
+    claimed = set(map(int, claimed))
+    listed = set(map(int, np.asarray(operation.removed_edges, np.uint64).ravel())) | claimed
+    if not claimed or not listed or listed & set(load_atom_tables(data_dir).retired):
+        raise PaintError('object_changed', 'A manual split supervoxel is no longer current.')
+    ids = np.asarray(sorted(listed), np.uint64)
+    if any(int(root) != int(expected_root) for root in cg.get_roots(ids)):
+        raise PaintError('object_changed', 'The object changed before the manual split lock.')
+    leaves = set(map(int, cg.get_subgraph_leaves(np.uint64(expected_root))))
+    if not claimed <= leaves:
+        raise PaintError('object_changed', 'A claimed supervoxel left the expected root.')
+    edges = active_manual_edges(cg, expected_root)
+    boundary = {edge for edge in edges if (edge[0] in claimed) != (edge[1] in claimed)}
+    if boundary != set(_pairs(expected_edges)) or boundary != set(_pairs(operation.removed_edges)):
+        raise PaintError('object_changed', 'The manual split boundary changed before the lock.')
+
+
+def validate_manual_merge(operation, node_root, target_root, *, data_dir='/data', contact_check=None):
+    """Check both expected roots and (when supplied) face contact under lock."""
+    from supervoxel_history import load_atom_tables
+    edges = np.asarray(operation.added_edges, np.uint64).reshape(-1, 2)
+    if edges.shape != (1, 2):
+        raise PaintError('object_changed', 'A manual merge must contain one edge.')
+    endpoints = edges[0]
+    if int(endpoints[0]) == int(endpoints[1]) or set(map(int, endpoints)) & set(load_atom_tables(data_dir).retired):
+        raise PaintError('object_changed', 'A manual merge supervoxel is no longer current.')
+    roots = list(map(int, operation.cg.get_roots(endpoints)))
+    if roots != [int(node_root), int(target_root)] or roots[0] == roots[1]:
+        raise PaintError('object_changed', 'A manual merge endpoint changed before the lock.')
+    if contact_check is not None and not contact_check():
+        raise PaintError('object_changed', 'The manual merge contact no longer exists.')
+
+
+def install_manual_hooks():
+    """Bind each native operation after its root lock and before graph writes."""
+    from pychunkedgraph.graph import operation
+    from pychunkedgraph.graph.exceptions import PreconditionError
+    for cls in (operation.SplitOperation, operation.MergeOperation):
+        native_log = cls._create_log_record
+        if not getattr(native_log, '_cave_manual', False):
+            def make_log_wrapper(original):
+                @functools.wraps(original)
+                def create_log(op, *, operation_id, timestamp, operation_ts, new_root_ids, status=1, exception=''):
+                    context = active_manual.get()
+                    if context is not None and status == 1:
+                        # PCG has acquired its root locks and generated the ID,
+                        # but has not written even the CREATED log row yet.
+                        context['journal'].bind_native(context['step_id'], int(operation_id))
+                    return original(op, operation_id=operation_id, timestamp=timestamp,
+                                    operation_ts=operation_ts, new_root_ids=new_root_ids,
+                                    status=status, exception=exception)
+                create_log._cave_manual = True
+                return create_log
+            cls._create_log_record = make_log_wrapper(native_log)
+        native = cls._apply
+        if getattr(native, '_cave_manual', False):
+            continue
+
+        def make_wrapper(original):
+            @functools.wraps(original)
+            def apply(op, *, operation_id, timestamp):
+                context = active_manual.get()
+                if context is None:
+                    return original(op, operation_id=operation_id, timestamp=timestamp)
+                try:
+                    context['validator'](op)
+                    context['journal'].hand_off(context['step_id'])
+                    return original(op, operation_id=operation_id, timestamp=timestamp)
+                except PaintError as error:
+                    context['error'] = error
+                    raise PreconditionError(str(error)) from error
+                except Exception as error:
+                    # Fail closed when the write-ahead record cannot be persisted.
+                    if context['journal'].data.get('steps') and any(
+                            step.get('step_id') == context['step_id'] and step.get('status') == 'handed_off'
+                            for step in context['journal'].data['steps']):
+                        raise
+                    context['error'] = PaintError('object_changed', 'Manual precondition or provenance failed: ' + str(error))
+                    raise PreconditionError(str(context['error'])) from error
+            apply._cave_manual = True
+            return apply
+        cls._apply = make_wrapper(native)
+
+
+@contextmanager
+def manual_native_operation(journal, step_id, validator):
+    install_manual_hooks()
+    context = {'journal': journal, 'step_id': step_id, 'validator': validator, 'error': None}
+    token = active_manual.set(context)
+    try:
+        yield
+    except Exception:
+        if context['error'] is not None:
+            raise context['error']
+        raise
+    finally:
+        active_manual.reset(token)
 
 
 def _fault(point, context=None, **values):
@@ -605,6 +732,14 @@ def _seam_targets(context, cg, root, sources, sinks, grouped):
 
 
 def painted_split(native, table_id, spec, body, data_dir='/data', started=None):
+    """Serialize painted cuts with manual edits across the entire request."""
+    from supervoxel_paint_history import paint_lock
+    started = time.monotonic() if started is None else started
+    with paint_lock(data_dir):
+        return _painted_split_locked(native, table_id, spec, body, data_dir=data_dir, started=started)
+
+
+def _painted_split_locked(native, table_id, spec, body, data_dir='/data', started=None):
     from flask import g, request
     from pychunkedgraph.app import app_utils
     from source_label_policy import remapped_body
@@ -624,6 +759,7 @@ def painted_split(native, table_id, spec, body, data_dir='/data', started=None):
     if spec.get('test_fixture'):
         limits.update(fixture_configuration(data_dir).get('paint_limits', {}))
     deadline = started + limits['max_seconds']
+    check_deadline(deadline)
     paint = parse_paint(body, limits)
     src_xyz, sink_xyz = rasterize(paint, spec['resolution_nm_xyz'], spec['shape_xyz'], limits,
                                 deadline, checkpoint=lambda: _fault('raster'))

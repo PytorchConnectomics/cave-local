@@ -68,6 +68,8 @@ both colours are refined; a refused cut may retain those refinements while
 preserving the object. Report the structured refusal and locations to the user.
 The separate cave-seg-bio brush is not shipped by this repository.
 
+For point grow, read the [request, verification and commit contract](../../docs/operations.md#point-grow-opt-in); the feature is off by default.
+
 Retain `data/supervoxel_splits/paint/` provenance. `bin/cave svsplit repair DEPLOYMENT`
 reports pending native operations with their roots, locks and partition comparison.
 Use `bin/cave svsplit repair DEPLOYMENT --pcg-repair OPERATION_ID` only for the
@@ -97,3 +99,9 @@ Neither state proves that no graph rows changed, even if the diagnostic
 partition matches the pre-cut partition. Retain optional `paint_record_state`
 response diagnostics; never delete these records or clear locks by hand.
 Disabling paint retains recovery.
+
+Manual paint version 2 remains experimental and incomplete. Its [intended
+state and client contract](../../docs/operations.md#manual-paint-experimental-contract-incomplete)
+is for disposable testing only; do not enable it on real volumes. Preserve
+manual records and publication journals when investigating a failure. Record
+what was actually tested; version-1 paint acceptance does not qualify it.

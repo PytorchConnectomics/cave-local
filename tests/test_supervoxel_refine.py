@@ -378,6 +378,89 @@ def test_grid_then_seeded_same_piece_is_staged_as_one_replacement():
     assert np.all(pieces > 0)
 
 
+def test_exact_mask_refinement_ignores_grid_and_rejects_mixed_seeds():
+    snapshot = {"atom": 100, "lo": np.zeros(3, int), "voxels": np.full((1, 3, 7), 100, np.uint64)}
+    claim = [[0, y, 3] for y in range(3)]
+    pieces, count = refine._compute_pieces(snapshot, {"claim_vox": claim}, (1, 1, 1), (10, 10, 10))
+    assert count == 3
+    assert len(set(pieces[0, :, 3])) == 1
+    assert pieces[0, 1, 0] != pieces[0, 1, 6]
+    with pytest.raises(ValueError, match="cannot be combined"):
+        refine._compute_pieces(snapshot, {"claim_vox": claim, "source_vox": [[0, 0, 0]]}, (1, 1, 1), (10, 10, 10))
+
+
+def test_exact_mask_returns_claimed_ids_and_binds_before_staging(tmp_path, monkeypatch):
+    cg = Graph()
+    cg.cache = None
+    cg.segmentation_resolution = (10, 10, 10)
+    cg.client = SimpleNamespace(create_operation_id=lambda: np.uint64(123))
+    snapshot = {"roots": [1000, 2000], "parent": 10, "root": 1000,
+                "root_timestamps": {"1000": "original-a", "2000": "original-b"},
+                "l2": {"10": {"root": 1000, "children": [100]},
+                       "20": {"root": 2000, "children": [200]}},
+                "atom": 100, "lo": np.zeros(3, int), "voxels": np.full((1, 1, 3), 100, np.uint64)}
+    binding = tmp_path / "intent.json"
+    def bind(atom, operation):
+        refine.atomic_write(binding, json.dumps({"atom": atom, "operation": operation}).encode())
+    def stage(*args):
+        assert json.loads(binding.read_text()) == {"atom": 100, "operation": "123"}
+        return journal(tmp_path)
+    def publish(j, store, **kwargs):
+        assert json.loads(binding.read_text())["operation"] == j.data["operation_id"]
+        j.transition("published")
+        j.transition("verified")
+        j.transition("done")
+    monkeypatch.setattr(refine, "install_lock_ownership_fix", lambda: None)
+    monkeypatch.setattr(refine, "_recover_locked", lambda *args: None)
+    monkeypatch.setattr(history, "load_atom_tables", lambda *args: SimpleNamespace(retired=frozenset()))
+    monkeypatch.setattr(refine, "_discover", lambda *args: snapshot)
+    monkeypatch.setattr(refine, "_unwrapped_lock", lambda *args: (True, [1000, 2000]))
+    monkeypatch.setattr(refine, "_release", lambda *args: None)
+    monkeypatch.setattr(refine, "_renew", lambda *args: None)
+    monkeypatch.setattr(refine, "validate_preconditions", lambda *args: None)
+    monkeypatch.setattr(refine, "_allocate", lambda *args: np.asarray([101, 102, 103], np.uint64))
+    monkeypatch.setattr(refine, "_stage", stage)
+    monkeypatch.setattr(refine, "publish_journal", publish)
+    result = refine.refine(cg, [{"atom": 100, "claim_vox": [[0, 0, 1]]}],
+                           data_dir=tmp_path, bind_operation=bind)
+    assert result.operation_ids == ["123"]
+    assert result.new_ids[100] == [101, 102, 103]
+    assert result.claimed_ids[100] == [102]
+
+
+def test_allocation_inputs_detect_background_and_neighbours_across_chunks():
+    class Volume:
+        volume_size = np.asarray([8, 4, 4])
+        def __init__(self):
+            self.data = np.zeros((8, 4, 4), np.uint64)
+            self.data[2, 1, 1] = 100
+        def __getitem__(self, slices):
+            return self.data[slices][..., None]
+    graph = SimpleNamespace(meta=SimpleNamespace(graph_config=SimpleNamespace(CHUNK_SIZE=(4, 4, 4))))
+    volume = Volume()
+    groups, chunks, neighbours = refine._allocation_inputs(graph, [[3, 1, 1], [4, 1, 1]], volume)
+    assert [coord for coord, _ in groups] == [(0, 0, 0), (1, 0, 0)]
+    assert set(chunks) == {(0, 0, 0), (1, 0, 0)}
+    assert neighbours == {100}
+    volume.data[4, 1, 1] = 200
+    with pytest.raises(refine.PreconditionsChanged, match="preimage"):
+        refine._allocation_inputs(graph, [[3, 1, 1], [4, 1, 1]], volume)
+
+
+def test_allocation_recovery_uses_separate_fences_and_existing_root_locks(tmp_path, monkeypatch):
+    j = journal(tmp_path, state="publishing")
+    j.data.update(kind="background_allocation", roots=[3000], lock_roots=[])
+    j.save()
+    store = RecordingStore()
+    checks = []
+    monkeypatch.setattr(refine, "PublicationStore", lambda *args: store)
+    monkeypatch.setattr(refine, "_validate_allocation_preconditions", lambda cg, data: checks.append(data["operation_id"]))
+    cg = SimpleNamespace(client=SimpleNamespace())
+    assert refine._recover_locked(cg, tmp_path, repair=True) == [{"operation_id": "123", "state": "done"}]
+    assert checks == ["123"]
+    assert j.data["roots"] == [3000]
+
+
 @pytest.mark.parametrize("failure", ["renew", "neighbour_timestamp"])
 @pytest.mark.parametrize("abort_write_failure", [False, True])
 def test_expired_staging_lock_aborts_without_publication_then_recomputes(
@@ -385,7 +468,7 @@ def test_expired_staging_lock_aborts_without_publication_then_recomputes(
     cg = Graph()
     cg.cache = None
     cg.segmentation_resolution = (10, 10, 10)
-    locks, released, staged, publications = [], [], [], []
+    locks, released, staged, publications, bindings = [], [], [], [], []
     calls = {"renew": 0}
 
     class Client:
@@ -415,6 +498,7 @@ def test_expired_staging_lock_aborts_without_publication_then_recomputes(
                 "parent": 10, "root": 1000}
 
     def prepare(cg, snapshot, pieces, new, tables, operation, reason, grid_xyz, data_dir):
+        assert bindings[-1] == (100, str(operation))
         j = journal(tmp_path, operation=str(operation))
         j.data["root_timestamps"] = snapshot["root_timestamps"]
         j.save()
@@ -450,8 +534,10 @@ def test_expired_staging_lock_aborts_without_publication_then_recomputes(
             return native_write(path, content)
 
         monkeypatch.setattr(refine, "atomic_write", write)
-    result = refine.refine(cg, [{"atom": 100}], data_dir=tmp_path)
+    result = refine.refine(cg, [{"atom": 100}], data_dir=tmp_path,
+                           bind_operation=lambda atom, operation: bindings.append((atom, operation)))
     assert result.count == 1 and publications == ["124"]
+    assert bindings == [(100, "123"), (100, "124")]
     assert locks == [[1000, 2000], [1000, 2000]]
     assert released == [(1000, 123), (2000, 123), (1000, 124), (2000, 124)]
     assert staged[0].path.parent.name == "aborted"

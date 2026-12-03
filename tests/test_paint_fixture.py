@@ -33,6 +33,24 @@ def test_paint_geometry_preserves_old_targets_and_has_the_intended_contacts(vari
     assert label(neck)[1] == 2
     assert label(np.isin(painted, [1501, 1502]))[1] == 2
     assert label(np.isin(painted, [1503, 1504]))[1] == 2
+    bridge = (1711, 1712, 1713)
+    assert label(np.isin(painted, bridge))[1] == 3
+    for fragment in bridge:
+        positions = np.argwhere(painted == fragment)
+        assert len(positions) == 64
+        # Graph chunks are XYZ [16, 16, 8]; all bridge pieces share one.
+        assert set(map(tuple, positions[:, ::-1] // [16, 16, 8])) == {(0, 1, 7)}
+    manual = geometry['manual_smoke']
+    assert int(painted[tuple(manual['erase_vox'][::-1])]) == 1601
+    assert int(painted[tuple(manual['erase_remainder_vox'][::-1])]) == 1601
+    assert int(painted[tuple(manual['target_vox'][::-1])]) == 1602
+    assert int(painted[tuple(manual['smoke_erase_vox'][::-1])]) == 1601
+    assert int(painted[tuple(manual['publication_erase_vox'][::-1])]) == 1602
+    assert np.all(painted[50:54, 16:24, 18:26] == 1603)
+    assert int(painted[tuple(manual['background_vox'][::-1])]) == 0
+    adjacent = list(manual['background_vox'])
+    adjacent[0] -= 1
+    assert int(painted[tuple(adjacent[::-1])]) == 1602
     fake = geometry['fake_edge']
     for point, fragment in zip(fake['near_sources_vox'] + fake['near_sinks_vox'], fake['near_labels']):
         assert int(painted[tuple(point[::-1])]) == fragment
@@ -51,8 +69,19 @@ def test_generated_paint_manifest_and_expected_geometry_are_self_contained(tmp_p
     assert manifest['atom_policy'] == 'agglomerated_supervoxels'
     assert manifest['supervoxel_split']['enabled']
     assert manifest['supervoxel_split']['paint']['enabled']
+    assert manifest['supervoxel_split']['paint']['manual_enabled']
+    assert manifest['supervoxel_split']['grow']['enabled']
     expected = json.loads((directory / 'expected.json').read_text())
     geometry = expected['paint_geometry']
+    grow = expected['grow_geometry']
+    labels, _ = make_fixture.add_paint_geometry(make_fixture.fixture_arrays('zyx')[0])
+    from scipy.ndimage import label
+    for fragment, point in zip(grow['labels'], grow['points_vox']):
+        assert int(labels[tuple(point[::-1])]) == fragment
+    assert label(np.isin(labels, grow['labels']))[1] == 3
+    assert labels[tuple(grow['background_vox'][::-1])] == 0
+    for fragment, point in zip(grow['bridge_labels'], grow['bridge_points_vox']):
+        assert int(labels[tuple(point[::-1])]) == fragment
     with np.load(directory / 'agglomeration.npz') as data:
         lookup = dict(zip(map(int, data['fragment']), map(int, data['segment'])))
         for group in geometry['segment_groups']:
@@ -60,6 +89,8 @@ def test_generated_paint_manifest_and_expected_geometry_are_self_contained(tmp_p
             assert lookup[group[0]] > 0
         assert lookup[1501] == lookup[1502] == 0
         assert lookup[1503] == lookup[1504] == 0
+        assert all(lookup[fragment] == 0 for fragment in grow['labels'])
+        assert all(lookup[fragment] == 0 for fragment in grow['bridge_labels'])
     volume = CloudVolume('file://' + str(directory / 'segmentation'))
     assert list(volume.volume_size) == manifest['shape_xyz']
 

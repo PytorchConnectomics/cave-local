@@ -28,6 +28,9 @@ import numpy as np
 _repair_solve_box = ContextVar('cave_paint_repair_solve_box', default=None)
 _repair_edges = ContextVar('cave_paint_repair_edges', default=None)
 _repair_box_install_lock = threading.Lock()
+_paint_locks_guard = threading.Lock()
+_paint_thread_locks = {}
+_paint_lock_local = threading.local()
 
 
 class PaintHistoryError(RuntimeError):
@@ -120,13 +123,34 @@ def _directories(data_dir):
 @contextmanager
 def paint_lock(data_dir='/data'):
     root = _directories(data_dir)
-    descriptor = os.open(root / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield root
-    finally:
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
+    key = str(root.resolve())
+    with _paint_locks_guard:
+        thread_lock = _paint_thread_locks.setdefault(key, threading.RLock())
+    # flock on a second descriptor is not reentrant, even in the same process.
+    # Serialise threads as well as processes, and reuse the owning thread's
+    # descriptor for nested journal updates inside an edit-wide lock.
+    with thread_lock:
+        held = getattr(_paint_lock_local, 'held', None)
+        if held is None:
+            held = _paint_lock_local.held = {}
+        if key in held:
+            held[key][1] += 1
+            try:
+                yield root
+            finally:
+                held[key][1] -= 1
+        else:
+            descriptor = os.open(root / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                held[key] = [descriptor, 1]
+                try:
+                    yield root
+                finally:
+                    del held[key]
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
 
 
 def _read(path):
@@ -387,6 +411,202 @@ class PaintJournal:
                 report = _report(cg, record)
             self.data = record
         return report
+
+
+class ManualJournal:
+    """Write-ahead provenance for a manual edit with multiple operations.
+
+    Publication IDs are reserved in this record before staging. Native IDs
+    are bound and handed off under the native root lock before graph writes.
+    Manual records have a stable request-ID path even after completion.
+    """
+    def __init__(self, data_dir, data):
+        self.data_dir = Path(data_dir)
+        self.data = data
+
+    @property
+    def request_id(self):
+        return self.data['request_id']
+
+    @property
+    def path(self):
+        return self.data_dir / 'supervoxel_splits' / 'paint' / 'manual' / (self.request_id + '.json')
+
+    @staticmethod
+    def _request_id(value):
+        if not isinstance(value, str) or not value or len(value) > 128 or not all(
+                c.isascii() and (c.isalnum() or c in '-_') for c in value):
+            raise ValueError('Invalid manual paint record id')
+        return value
+
+    @classmethod
+    def create(cls, data_dir, data, request_id=None, *, planned_steps=None):
+        request_id = cls._request_id(request_id or uuid.uuid4().hex)
+        if not isinstance(data, dict) or set(data) & {'version', 'kind', 'request_id', 'state', 'steps', 'planned_steps_sealed'}:
+            raise PaintHistoryError('Invalid reserved fields in manual record')
+        steps = []
+        for step_id, kind in planned_steps or ():
+            step_id = cls._request_id(step_id)
+            if kind not in ('refinement', 'allocation', 'split', 'merge'):
+                raise ValueError('Unknown manual paint step kind')
+            if any(step['step_id'] == step_id for step in steps):
+                raise PaintHistoryError('Duplicate manual paint step')
+            steps.append({'step_id': step_id, 'kind': kind, 'status': 'planned'})
+        record = _copy(dict(data, version=1, kind='manual', request_id=request_id,
+                            state='pending', steps=steps))
+        if planned_steps is not None:
+            record['planned_steps_sealed'] = True
+        journal = cls(data_dir, record)
+        with paint_lock(data_dir) as root:
+            folder = root / 'manual'
+            if folder.is_symlink():
+                raise PaintHistoryError('Manual paint record directory is a symlink')
+            if not folder.exists():
+                folder.mkdir()
+                _sync_directory(root)
+            if journal.path.exists() or journal.path.is_symlink():
+                raise PaintHistoryError('Manual paint record already exists')
+            atomic_json(journal.path, record)
+        return journal
+
+    @classmethod
+    def open(cls, data_dir, request_id):
+        journal = cls(data_dir, {'request_id': cls._request_id(request_id)})
+        record = _read(journal.path)
+        if record.get('kind') != 'manual' or record.get('request_id') != request_id:
+            raise PaintHistoryError('Invalid manual paint record')
+        journal.data = record
+        return journal
+
+    def _mutate(self, action):
+        with paint_lock(self.data_dir):
+            record = _read(self.path)
+            if record.get('kind') != 'manual' or record.get('request_id') != self.request_id:
+                raise PaintHistoryError('Invalid manual paint record')
+            if record.get('state') != 'pending':
+                raise PaintHistoryError('Cannot update a finished manual record')
+            action(record)
+            atomic_json(self.path, record)
+            self.data = record
+        return self
+
+    def update(self, **changes):
+        if set(changes) & {'version', 'kind', 'request_id', 'state', 'steps', 'planned_steps_sealed'}:
+            raise PaintHistoryError('Cannot update protected manual record fields')
+        return self._mutate(lambda record: record.update(_copy(changes)))
+
+    def intent(self, step_id, kind, **data):
+        step_id = self._request_id(step_id)
+        if kind not in ('refinement', 'allocation', 'split', 'merge'):
+            raise ValueError('Unknown manual paint step kind')
+        if set(data) & {'step_id', 'kind', 'status', 'operation_id', 'result'}:
+            raise PaintHistoryError('Cannot overwrite protected manual step fields')
+        def add(record):
+            existing = [step for step in record['steps'] if step['step_id'] == step_id]
+            if existing:
+                step = existing[0]
+                if len(existing) != 1 or step['kind'] != kind or step['status'] != 'planned':
+                    raise PaintHistoryError('Duplicate manual paint step')
+                step.update(_copy(dict(data, status='intent')))
+            else:
+                if record.get('planned_steps_sealed'):
+                    raise PaintHistoryError('Manual operation was absent from its durable plan')
+                record['steps'].append(_copy(dict(data, step_id=step_id, kind=kind, status='intent')))
+        return self._mutate(add)
+
+    def _step(self, record, step_id):
+        matches = [step for step in record['steps'] if step['step_id'] == step_id]
+        if len(matches) != 1:
+            raise PaintHistoryError('Unknown manual paint step')
+        return matches[0]
+
+    def _bind(self, step_id, operation_id, kinds):
+        operation_id = str(_id(operation_id))
+        def bind(record):
+            step = self._step(record, step_id)
+            if step['kind'] not in kinds:
+                raise PaintHistoryError('Conflicting manual operation binding')
+            if step['status'] not in ('intent', 'bound'):
+                raise PaintHistoryError('Manual operation already handed off')
+            old_id = step.get('operation_id')
+            if old_id not in (None, operation_id):
+                # Only a refinement may retry, and only after the previous
+                # operation has no active publication directory. The mutation
+                # lock held by refine prevents staging concurrently here.
+                journal_dir = self.data_dir / 'supervoxel_splits' / 'journal' / str(_id(old_id))
+                if step['kind'] != 'refinement' or journal_dir.exists() or journal_dir.is_symlink():
+                    raise PaintHistoryError('Conflicting manual operation binding')
+                step.setdefault('previous_operation_ids', []).append(old_id)
+            step.update(operation_id=operation_id, status='bound')
+        return self._mutate(bind)
+
+    def bind_publication(self, step_id, operation_id):
+        return self._bind(step_id, operation_id, ('refinement', 'allocation'))
+
+    def bind_native(self, step_id, operation_id):
+        return self._bind(step_id, operation_id, ('split', 'merge'))
+
+    def hand_off(self, step_id):
+        def hand_off(record):
+            step = self._step(record, step_id)
+            if step['kind'] not in ('split', 'merge') or step['status'] != 'bound':
+                raise PaintHistoryError('Native operation must be bound before hand-off')
+            step['status'] = 'handed_off'
+        return self._mutate(hand_off)
+
+    def result(self, step_id, **result):
+        def complete(record):
+            step = self._step(record, step_id)
+            if step['status'] not in ('bound', 'handed_off'):
+                raise PaintHistoryError('Manual operation must be bound before its result')
+            step.update(status='complete', result=_copy(result))
+        return self._mutate(complete)
+
+    def finish(self, *, error=None):
+        def finish(record):
+            record.update(state='failed' if error is not None else 'completed')
+            if error is not None:
+                record['error'] = str(error)
+        return self._mutate(finish)
+
+    def step_statuses(self, cg):
+        """Read authoritative status from durable publication journals/native logs."""
+        record = self.open(self.data_dir, self.request_id).data
+        result = []
+        for step in record['steps']:
+            entry = _copy(step)
+            operation_id = step.get('operation_id')
+            if operation_id is None:
+                status = 'planned' if step.get('status') == 'planned' else 'intent'
+            elif step['kind'] in ('refinement', 'allocation'):
+                path = (self.data_dir / 'supervoxel_splits' / 'journal' /
+                        str(_id(operation_id)) / 'journal.json')
+                archived = path.parent.parent / 'aborted' / path.parent.name / 'journal.json'
+                if path.is_symlink() or archived.is_symlink():
+                    raise PaintHistoryError('Publication journal must be a regular file')
+                if path.exists():
+                    status = _read(path).get('state')
+                elif archived.exists():
+                    # The atomic archive rename also removes the fence even if
+                    # persisting the aborted state itself failed.
+                    _read(archived)
+                    status = 'aborted'
+                else:
+                    status = 'not_published'
+                if status not in ('not_published', 'prepared', 'fenced', 'publishing', 'published',
+                                  'verify_failed', 'verified', 'done', 'aborted'):
+                    raise PaintHistoryError('Invalid publication journal status')
+            elif step['status'] in ('intent', 'bound'):
+                status = 'not_applied'
+            else:
+                _, native, _ = _status(cg, _id(operation_id))
+                # EXCEPTION is written only by execute's _apply exception
+                # handler, which runs before the graph _write phase.
+                status = ('applied' if native == 'SUCCESS' else
+                          'not_applied' if native == 'EXCEPTION' else 'ambiguous')
+            entry['durable_status'] = status
+            result.append(entry)
+        return result
 
 
 def recover_paint(cg, data_dir='/data', now=None, *, force=False, request_id=None):

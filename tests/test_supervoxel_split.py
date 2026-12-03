@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from supervoxel_split import (  # noqa: E402
     Edge, grid_pieces, internal_affinity, neighbour_contacts, piece_contacts,
-    rewrite_edges, seeded_pieces,
+    rewrite_edges, seeded_pieces, mask_pieces, background_components,
 )
 
 
@@ -48,6 +48,40 @@ def assert_partition(mask, pieces, count):
 def centroids(pieces):
     return {int(piece): np.argwhere(pieces == piece).mean(axis=0)
             for piece in np.unique(pieces) if piece}
+
+
+def test_exact_mask_pieces_partition_and_are_deterministic():
+    mask = np.ones((1, 3, 7), bool)
+    claim = [(0, y, 3) for y in range(3)]
+    pieces, count, claimed = mask_pieces(mask, claim)
+    assert count == 3 and len(claimed) == 1
+    assert_partition(mask, pieces, count)
+    assert set(pieces[tuple(np.asarray(claim).T)]) == set(claimed)
+    assert pieces[0, 1, 0] != pieces[0, 1, 6]
+    repeated = mask_pieces(mask, claim[::-1])
+    np.testing.assert_array_equal(pieces, repeated[0])
+    assert (count, claimed) == repeated[1:]
+
+
+def test_exact_mask_handles_two_claim_blobs_and_invalid_points():
+    mask = np.ones((1, 3, 7), bool)
+    pieces, count, claimed = mask_pieces(mask, [(0, 1, 1), (0, 1, 5)])
+    assert count == 3 and len(claimed) == 2
+    assert_partition(mask, pieces, count)
+    with pytest.raises(ValueError):
+        mask_pieces(mask, [(1, 1, 1)])
+
+
+def test_background_components_are_sparse_chunk_bounded_and_deterministic():
+    points = np.asarray([[3, 0, 0], [4, 0, 0], [4, 1, 0], [7, 7, 7], [3, 0, 0]])
+    result = background_components(points, (4, 4, 4))
+    assert [group for group, _ in result] == [(0, 0, 0), (1, 0, 0), (1, 1, 1)]
+    assert [part.tolist() for _, part in result] == [[[3, 0, 0]], [[4, 0, 0], [4, 1, 0]], [[7, 7, 7]]]
+    reverse = background_components(points[::-1], (4, 4, 4))
+    assert [(c, p.tolist()) for c, p in reverse] == [(c, p.tolist()) for c, p in result]
+    assert background_components([], (4, 4, 4)) == []
+    with pytest.raises(ValueError):
+        background_components([[-1, 0, 0]], (4, 4, 4))
 
 
 def test_grid_dumbbell_tube_and_disconnected_parts_are_partitioned():

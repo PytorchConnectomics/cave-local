@@ -18,19 +18,20 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def validate_paint_config(paint):
     """Validate operational limits without silently accepting mistyped fields."""
-    from supervoxel_paint import PAINT_LIMITS
-    if not isinstance(paint, dict) or type(paint.get('enabled', False)) is not bool:
+    from supervoxel_paint import PAINT_LIMITS, MANUAL_LIMITS
+    if (not isinstance(paint, dict) or type(paint.get('enabled', False)) is not bool
+            or type(paint.get('manual_enabled', False)) is not bool):
         raise ValueError('supervoxel_split.paint must be an object with a boolean enabled field')
-    if set(paint) - (set(PAINT_LIMITS) | {'enabled'}):
+    if set(paint) - (set(PAINT_LIMITS) | set(MANUAL_LIMITS)):
         raise ValueError('Unknown supervoxel_split.paint option')
-    result = {**PAINT_LIMITS, 'enabled': False, **paint}
+    result = {**PAINT_LIMITS, **MANUAL_LIMITS, **paint}
     box = result['max_box_voxels']
     if (not isinstance(box, (list, tuple)) or len(box) != 3
             or any(type(value) is not int or value <= 0 for value in box)):
         raise ValueError('supervoxel_split.paint.max_box_voxels needs three positive XYZ integers')
     real_limits = {'max_radius_nm', 'max_cut_distance_nm', 'max_seconds'}
     for name, value in result.items():
-        if name in {'enabled', 'max_box_voxels'}:
+        if name in {'enabled', 'manual_enabled', 'max_box_voxels'}:
             continue
         if name in real_limits:
             valid = type(value) in (int, float) and math.isfinite(value) and value > 0
@@ -42,6 +43,20 @@ def validate_paint_config(paint):
     return result
 
 
+def validate_grow_config(grow):
+    """Validate the opt-in grow gate and its bounded integer limits."""
+    from supervoxel_grow import GROW_LIMITS
+    if not isinstance(grow, dict) or type(grow.get('enabled', False)) is not bool:
+        raise ValueError('supervoxel_split.grow must be an object with a boolean enabled field')
+    if set(grow) - set(GROW_LIMITS):
+        raise ValueError('Unknown supervoxel_split.grow option')
+    result = {**GROW_LIMITS, **grow}
+    for name, value in result.items():
+        if name != 'enabled' and (type(value) is not int or value <= 0):
+            raise ValueError(f'supervoxel_split.grow.{name} must be a positive integer')
+    return result
+
+
 def enable_fixture_paint(meta):
     """The convenience switch cannot silently opt a supplied dataset in."""
     if not meta.get('test_fixture') or meta.get('atom_policy') != 'agglomerated_supervoxels':
@@ -49,7 +64,8 @@ def enable_fixture_paint(meta):
     split = meta.setdefault('supervoxel_split', {})
     split['enabled'] = True
     split.setdefault('grid_xyz', [4, 4, 4])
-    split['paint'] = validate_paint_config({**split.get('paint', {}), 'enabled': True})
+    split['paint'] = validate_paint_config({**split.get('paint', {}), 'enabled': True, 'manual_enabled': True})
+    split['grow'] = validate_grow_config({**split.get('grow', {}), 'enabled': True})
 
 
 def validate_manifest(meta):
@@ -89,7 +105,7 @@ def validate_manifest(meta):
         split = meta['supervoxel_split']
         if not isinstance(split, dict) or type(split.get('enabled', False)) is not bool:
             raise ValueError('supervoxel_split must be an object with a boolean enabled field')
-        if set(split) - {'enabled', 'grid_xyz', 'max_atoms', 'max_seconds', 'paint'}:
+        if set(split) - {'enabled', 'grid_xyz', 'max_atoms', 'max_seconds', 'paint', 'grow'}:
             raise ValueError('Unknown supervoxel_split option')
         grid = split.get('grid_xyz', [16, 16, 16])
         if (not isinstance(grid, list) or len(grid) != 3 or
@@ -107,6 +123,10 @@ def validate_manifest(meta):
             paint = validate_paint_config(split['paint'])
             if paint['enabled'] and policy != 'agglomerated_supervoxels':
                 raise ValueError('supervoxel_split.paint requires agglomerated_supervoxels')
+        if 'grow' in split:
+            grow = validate_grow_config(split['grow'])
+            if grow['enabled'] and (policy != 'agglomerated_supervoxels' or not split.get('enabled')):
+                raise ValueError('supervoxel_split.grow requires agglomerated_supervoxels and supervoxel_split.enabled')
     for field in ('image_https', 'segmentation_https') + (('agglomeration_https',) if policy == 'agglomerated_supervoxels' else ()):
         source = urlsplit(meta.get(field, ''))
         if any(character.isspace() or character in '{};"' for character in meta.get(field, '')):
@@ -211,8 +231,11 @@ def create(manifest, dest, source_dir=None, project_name=None, paint=False):
     token.chmod(0o600)
     for name in ('sitecustomize.py', 'wsgi.py', 'celery_app.py', 'local_mesh.py', 'source_label_policy.py',
                  'supervoxel_split.py', 'supervoxel_refine.py', 'supervoxel_history.py',
-                 'supervoxel_service.py', 'supervoxel_paint.py', 'supervoxel_paint_service.py',
-                 'supervoxel_paint_history.py', 'database_connections.py', 'segmentation_metadata.py'):
+                 'supervoxel_service.py', 'supervoxel_grow.py', 'supervoxel_paint.py', 'supervoxel_paint_service.py',
+                 'supervoxel_paint_history.py', 'supervoxel_manual_state.py',
+                 'supervoxel_manual_view.py', 'supervoxel_manual_planning.py',
+                 'supervoxel_manual_projection.py', 'supervoxel_manual_service.py',
+                 'database_connections.py', 'segmentation_metadata.py'):
         shutil.copyfile(ROOT / 'scripts' / name, dest / 'scripts' / name)
     shutil.copyfile(ROOT / 'scripts/ingest_segmentation_iteration.py', dest / 'scripts/ingest.py')
     for name in ('empty.ini', 'pcg.py', 'common.py'):

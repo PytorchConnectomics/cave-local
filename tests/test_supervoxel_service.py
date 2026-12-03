@@ -445,6 +445,50 @@ def test_disabling_new_refinement_preserves_existing_lineage_adapters(tmp_path):
     assert service.requires_adapters(disabled, tmp_path)
 
 
+def test_grow_summary_merge_and_error_status(tmp_path):
+    app = Flask(__name__)
+    service.attach(app, tmp_path)
+
+    @app.route('/grow/<int:status>')
+    def grow_response(status):
+        g.grow_summary = {'operation_id': '123', 'verified': None}
+        return jsonify({'operation_id': '123'}), status
+
+    client = app.test_client()
+    assert client.get('/grow/200').json == {
+        'operation_id': '123', 'grow': {'operation_id': '123', 'verified': None}}
+    assert client.get('/grow/400').json == {'operation_id': '123'}
+
+
+def test_grow_response_merge_failure_keeps_native_body(tmp_path):
+    app = Flask(__name__)
+    service.attach(app, tmp_path)
+
+    @app.route('/grow')
+    def grow_response():
+        g.grow_summary = {'bad': object()}
+        return jsonify({'operation_id': '123'})
+
+    response = app.test_client().get('/grow')
+    assert response.status_code == 200 and response.json == {'operation_id': '123'}
+
+
+@pytest.mark.parametrize('key', [b'"grow"', b'"\\u0067row"', b'"gr\\u006Fw"'])
+def test_grow_raw_limit_and_invalid_json_precede_graph(tmp_path, monkeypatch, key):
+    spec = {'supervoxel_split': {'grow': {'max_request_bytes': 16}}}
+    monkeypatch.setattr(service, 'configuration', lambda: spec)
+    common = SimpleNamespace(handle_split=lambda table: pytest.fail('native route called'))
+    policy.install(common)
+    app = Flask(__name__)
+    service.attach(app, tmp_path)
+    app.add_url_rule('/split', view_func=lambda: common.handle_split('graph'), methods=['POST'])
+    client = app.test_client()
+    for payload in (b'{' + key + b':' + b' ' * 32, b'{' + key + b':'):
+        response = client.post('/split', data=payload)
+        assert response.status_code == 400
+        assert response.json['paint_refusal']['kind'] == 'limit'
+
+
 @pytest.mark.parametrize('relative', ['op/journal.json', 'aborted/op/journal.json'])
 def test_disabled_journal_presence_requires_adapters_without_parsing(tmp_path, relative):
     journal = tmp_path / 'supervoxel_splits' / 'journal' / relative
