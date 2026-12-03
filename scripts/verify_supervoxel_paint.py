@@ -61,6 +61,12 @@ CASES = {
     "pn": "manual publication crashes retain operation ids, statuses and remaining work",
     "po": "manual response reconciles an intervening native merge and undo",
     "pr": "manual split result changed by a concurrent merge is refused",
+    "grow_split_merged": "grow separates a fake merge and verifies the operation timestamp against a subsequent edit",
+    "grow_undo_redo": "native undo and redo restore the grown partition",
+    "grow_bridge": "grow of a bridge reports every remainder root",
+    "grow_refusals": "connected, background, stale, mixed and bounded requests do not edit",
+    "grow_race": "a committed merge before the grow edit invalidates its snapshot",
+    "grow_after_root_ids": "a committed merge after root resolution invalidates its snapshot",
     "pi3": "partial graph rows without WRITE_STARTED retain guarded ambiguous recovery",
 }
 
@@ -119,6 +125,18 @@ def _internal(request):
                                      for cell in versions)
         result = {"graph_sha256": hashlib.sha256(json.dumps(sorted(cells)).encode()).hexdigest(),
                   "graph_cell_versions": len(cells)}
+    elif action == "grow_snapshot":
+        operation_id = np.uint64(request['operation_id'])
+        record, timestamp = cg.client.read_log_entry(operation_id)
+        atoms = np.asarray(request['atoms'], np.uint64)
+        at_t = cg.get_roots(atoms, time_stamp=timestamp)
+        latest = cg.get_roots(atoms)
+        result = {'timestamp': timestamp.isoformat(), 'at_t': list(map(int, at_t)),
+                  'latest': list(map(int, latest)),
+                  'log_roots': list(map(int, np.asarray(record[attributes.OperationLogs.RootID]).reshape(-1)))}
+    elif action == "grow_leaves":
+        result = {str(root): sorted(map(int, cg.get_subgraph_leaves(np.uint64(root))))
+                  for root in request['roots']}
     elif action == "removed_edge_evidence":
         operation_id = np.uint64(request["operation_id"])
         record, _ = cg.client.read_log_entry(operation_id)
@@ -306,6 +324,7 @@ class PaintVerifier(Verifier):
                         "-f", str(self.dest / "compose.yml")]
         expected = json.loads((Path(self.spec["source_dir"]) / "expected.json").read_text())
         self.geometry = expected["paint_geometry"]
+        self.grow_geometry = expected["grow_geometry"]
         self.paint_dir = self.dest / "data/supervoxel_splits/paint"
         self.report_path = self.folder / ("paint-report-" + self.run_id + ".json")
         self.report = {"passed": False, "project": self.spec["project_name"], "graph": self.spec["graph_id"],
@@ -317,7 +336,8 @@ class PaintVerifier(Verifier):
         source = Path(__file__).resolve().parent
         for name in ("supervoxel_paint.py", "supervoxel_paint_service.py", "supervoxel_paint_history.py",
                      "supervoxel_manual_service.py", "supervoxel_manual_projection.py",
-                     "supervoxel_manual_planning.py", "supervoxel_manual_state.py", "supervoxel_manual_view.py"):
+                     "supervoxel_manual_planning.py", "supervoxel_manual_state.py", "supervoxel_manual_view.py",
+                     "supervoxel_grow.py"):
             expected = hashlib.sha256((source / name).read_bytes()).hexdigest()
             assert hashlib.sha256((self.dest / "scripts" / name).read_bytes()).hexdigest() == expected, name
             result[name] = expected
@@ -1721,6 +1741,147 @@ class PaintVerifier(Verifier):
         assert undo.ok or 400 <= undo.status_code < 500, (undo.status_code, undo.text)
         return {'marker': marker, 'response': value, 'state': state, 'intervening_merge': merge,
                 'intervening_undo': undone, 'manual_undo_status': undo.status_code}
+
+    def grow_body(self, point, **fields):
+        point_nm = ((np.asarray(point, float) + .5) * self.spec['resolution_nm_xyz']).tolist()
+        return {'grow': {'point_nm': point_nm, **fields}}
+
+    def grow_merge(self, a, b):
+        nodes = self.at_points([a, b])
+        assert nodes[0]['root'] != nodes[1]['root']
+        result = self.post('/merge', [self.node(nodes[0]), self.node(nodes[1])]).json()
+        operation = self.operation(result['operation_id'])
+        assert operation['status'] == 0, operation
+        assert self.at_points([a])[0]['root'] != nodes[0]['root']
+        return result
+
+    def case_grow_split_merged(self):
+        a, b, c = self.grow_geometry['points_vox']
+        before = self.at_points([a, b, c])
+        atoms = [value['atom'] for value in before]
+        assert len({value['root'] for value in before}) == 3
+        merge = self.grow_merge(a, b)
+        self.set_fault('grow_before_verify', action='pause')
+        future = self.executor.submit(self.split_paint, self.grow_body(a), expected=None)
+        try:
+            marker = self.wait_marker()
+            interleaved = self.grow_merge(a, c)
+        finally:
+            self.clear_fault()
+        response = future.result(timeout=300)
+        assert response.status_code == 200, (response.status_code, response.text)
+        value = response.json()
+        summary = value['grow']
+        assert summary['removed_edges'] == 1
+        evidence = self.paint_probe('grow_snapshot', operation_id=value['operation_id'], atoms=atoms[:2])
+        later = self.operation(interleaved['operation_id'])
+        inclusive = set(evidence['at_t']) == set(map(int, value['new_root_ids'])) == set(evidence['log_roots'])
+        isolated = (evidence['at_t'] != evidence['latest'] and
+                    datetime.fromisoformat(later['timestamp']) > datetime.fromisoformat(evidence['timestamp']))
+        evidence.update(includes_grow=inclusive, excludes_later_edit=isolated)
+        leaves = {}
+        if inclusive and isolated:
+            assert summary['verified'] is True and summary['changed_since'] is True, summary
+            assert len(summary['remainder_roots']) == 1
+            leaves = self.paint_probe('grow_leaves', roots=evidence['at_t'])
+            assert leaves[str(summary['grown_root'])] == [atoms[0]]
+            assert leaves[str(summary['remainder_roots'][0])] == [atoms[1]]
+        else:
+            assert summary['verified'] is None and summary['verification_error'], (summary, evidence)
+        self.undo(interleaved['operation_id'])
+        self.saved['grow_merge'] = merge
+        self.saved['grow_operation'] = value
+        return {'merge': merge, 'grow': value, 'marker': marker, 'later_merge': interleaved,
+                'later_operation': later, 'timestamp_evidence': evidence, 'leaves': leaves}
+
+    def case_grow_undo_redo(self):
+        a, b, _ = self.grow_geometry['points_vox']
+        operation = self.saved['grow_operation']['operation_id']
+        undo = self.undo(operation).json()
+        assert self.at_points([a, b])[0]['root'] == self.at_points([a, b])[1]['root']
+        redo = self.redo(operation).json()
+        assert self.at_points([a, b])[0]['root'] != self.at_points([a, b])[1]['root']
+        return {'undo': undo, 'redo': redo}
+
+    def case_grow_bridge(self):
+        a, b, c = self.grow_geometry['bridge_points_vox']
+        initial = self.at_points([a, b, c])
+        merge_ab, merge_bc = self.grow_merge(a, b), self.grow_merge(b, c)
+        value = self.split_paint(self.grow_body(b)).json()
+        summary = value['grow']
+        assert summary['verified'] is True and len(summary['remainder_roots']) == 2, summary
+        current = self.at_points([a, b, c])
+        assert len({item['root'] for item in current}) == 3
+        leaves = self.paint_probe('grow_leaves', roots=[item['root'] for item in current])
+        for old, new in zip(initial, current):
+            assert leaves[str(new['root'])] == [old['atom']]
+        self.undo(value['operation_id'])
+        self.undo(merge_bc['operation_id'])
+        self.undo(merge_ab['operation_id'])
+        return {'grow': value, 'leaves': leaves}
+
+    def case_grow_refusals(self):
+        a, b, _ = self.grow_geometry['points_vox']
+        snapshot = self.snapshot('grow-refusals')
+        logs = self.paint_probe('logs')
+        point = self.grow_body(a)
+        results = [require_refusal(self.split_paint(point, expected=None), 'nothing_to_split'),
+                   require_refusal(self.split_paint(self.grow_body(self.grow_geometry['background_vox']), expected=None), 'background'),
+                   require_refusal(self.split_paint(self.grow_body(a, root_id='1'), expected=None), 'object_changed'),
+                   require_refusal(self.split_paint({**point, 'paint': {}}, expected=None), 'limit'),
+                   require_refusal(self.split_paint({**point, 'sources': []}, expected=None), 'limit')]
+        merge = self.grow_merge(a, b)
+        with self.grow_limits(max_box_voxels=1):
+            results.append(require_refusal(self.split_paint(point, expected=None), 'limit'))
+        self.undo(merge['operation_id'])
+        self.probe('compare', name=snapshot['snapshot'], partition=True)
+        # The only operation log additions must be our merge and its undo.
+        after = self.paint_probe('logs')
+        assert len(after) == len(logs) + 2, (logs, after)
+        return {'refusals': results}
+
+    @contextmanager
+    def grow_limits(self, **values):
+        self.set_fault('grow_options', action='none', grow_limits=values)
+        try:
+            yield
+        finally:
+            self.clear_fault()
+
+    def _grow_race(self, fault):
+        a, b, c = self.grow_geometry['points_vox']
+        setup = self.grow_merge(a, b)
+        before = self.paint_probe('logs')
+        root = self.at_points([a])[0]['root']
+        self.set_fault(fault, action='pause')
+        future = self.executor.submit(self.split_paint, self.grow_body(a), expected=None)
+        try:
+            marker = self.wait_marker()
+            merge = self.grow_merge(a, c)
+            assert self.at_points([a])[0]['root'] != root
+        finally:
+            self.clear_fault()
+        response = future.result(timeout=300)
+        if response.status_code == 400:
+            outcome = require_refusal(response, 'object_changed')
+        else:
+            assert fault == 'grow_after_root_ids' and response.status_code in (500, 503), response.text
+            assert 'lock' in response.text.lower(), ('Unexpected server error', response.text)
+            outcome = {'status': response.status_code, 'body': response.text}
+        after = self.paint_probe('logs')
+        for op, value in after.items():
+            if op not in before and op != str(merge['operation_id']):
+                assert not ({0, 3} & set(value['status_versions'])), value
+        assert len({item['root'] for item in self.at_points([a, b, c])}) == 1
+        self.undo(merge['operation_id'])
+        self.undo(setup['operation_id'])
+        return {'marker': marker, 'merge': merge, 'outcome': outcome}
+
+    def case_grow_race(self):
+        return self._grow_race('grow_before_edit')
+
+    def case_grow_after_root_ids(self):
+        return self._grow_race('grow_after_root_ids')
 
     def run(self, cases=None):
         selected = list(CASES) if cases is None else list(cases)

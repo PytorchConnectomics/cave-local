@@ -12,15 +12,16 @@ from types import SimpleNamespace
 
 
 _PAINT_KEY = re.compile(rb'"(?:p|\\u0070)(?:a|\\u0061)(?:i|\\u0069)(?:n|\\u006[eE])(?:t|\\u0074)"')
+_GROW_KEY = re.compile(rb'"(?:g|\\u0067)(?:r|\\u0072)(?:o|\\u006[fF])(?:w|\\u0077)"')
 
 
-def _has_paint_key(raw):
-    """Recognize a top-level paint key without decoding an unbounded body.
+def _has_bounded_key(raw, pattern, literal):
+    """Recognize a top-level key without decoding an unbounded body.
 
     Ignore nested keys and string values. JSON's escaped spelling of the key
     must still receive the byte limit before the full JSON decoder runs.
     """
-    if b'"paint"' not in raw and b'\\u' not in raw:
+    if literal not in raw and b'\\u' not in raw:
         return False
     depth, start, escaped, key = 0, None, False, False
     for index, value in enumerate(raw):
@@ -30,7 +31,7 @@ def _has_paint_key(raw):
             elif value == 92:
                 escaped = True
             elif value == 34:
-                if depth == 1 and key and index - start <= 31 and _PAINT_KEY.fullmatch(raw[start:index + 1]):
+                if depth == 1 and key and index - start <= 31 and pattern.fullmatch(raw[start:index + 1]):
                     return True
                 start = None
             continue
@@ -49,6 +50,14 @@ def _has_paint_key(raw):
         elif depth == 1 and value in (44, 58):
             key = value == 44
     return False
+
+
+def _has_paint_key(raw):
+    return _has_bounded_key(raw, _PAINT_KEY, b'"paint"')
+
+
+def _has_grow_key(raw):
+    return _has_bounded_key(raw, _GROW_KEY, b'"grow"')
 
 
 @contextlib.contextmanager
@@ -298,8 +307,15 @@ def install(common):
         from supervoxel_paint import PAINT_LIMITS, PaintError
         started = time.monotonic()
         raw = request.get_data()
+        grow_body = _has_grow_key(raw)
         paint_body = _has_paint_key(raw)
-        if paint_body:
+        if grow_body:
+            from supervoxel_grow import GROW_LIMITS
+            maximum = spec.get('supervoxel_split', {}).get('grow', {}).get(
+                'max_request_bytes', GROW_LIMITS['max_request_bytes'])
+            if len(raw) > maximum:
+                raise PaintError('limit', 'Grow request exceeds max_request_bytes.')
+        elif paint_body:
             maximum = spec.get('supervoxel_split', {}).get('paint', {}).get(
                 'max_request_bytes', PAINT_LIMITS['max_request_bytes'])
             if len(raw) > maximum:
@@ -307,11 +323,14 @@ def install(common):
         try:
             body = json.loads(raw)
         except (ValueError, UnicodeError) as error:
-            if paint_body:
-                raise PaintError('limit', 'Paint request must be valid JSON.') from error
+            if grow_body or paint_body:
+                raise PaintError('limit', ('Grow' if grow_body else 'Paint') + ' request must be valid JSON.') from error
             return original_split(table_id)
         if not isinstance(body, dict):
             return original_split(table_id)
+        if 'grow' in body:
+            from supervoxel_grow import grow_split
+            return grow_split(table_id, spec, body, started=started)
         if 'paint' in body:
             if isinstance(body['paint'], dict) and type(body['paint'].get('version')) is int and body['paint']['version'] == 2:
                 return manual_split(table_id, spec, body, started=started)

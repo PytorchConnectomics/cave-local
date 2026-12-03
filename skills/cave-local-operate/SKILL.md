@@ -68,6 +68,8 @@ both colours are refined; a refused cut may retain those refinements while
 preserving the object. Report the structured refusal and locations to the user.
 The separate cave-seg-bio brush is not shipped by this repository.
 
+For point grow, read the [request, verification and commit contract](../../docs/operations.md#point-grow-opt-in); the feature is off by default.
+
 Retain `data/supervoxel_splits/paint/` provenance. `bin/cave svsplit repair DEPLOYMENT`
 reports pending native operations with their roots, locks and partition comparison.
 Use `bin/cave svsplit repair DEPLOYMENT --pcg-repair OPERATION_ID` only for the

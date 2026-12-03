@@ -145,6 +145,17 @@ lock-delay paths through the first `_write` persistence gate. Each report must
 distinguish passed, failed and pending cases. The older svsplit report alone
 does not establish paint acceptance.
 
+The same generated paint fixture enables point grow and records the separated
+objects and interior points in `expected.json.grow_geometry`. Its verifier
+also exercises a merged pair, exact grown and remainder leaves, undo/redo,
+a bridge with two remainder roots, connected and background refusals, stale
+roots, mixed requests, limits, and the pre-edit and post-root-resolution races.
+For both races the injected merge must itself commit. Check the operation-time
+root read against the grow result and against an immediately subsequent edit;
+report the actual timestamp-bound evidence and any unverified result. The
+disabled gate is covered separately by unit tests. See the
+[point-grow contract](operations.md#point-grow-opt-in).
+
 The `pd` and `pe` verifier cases reflect service behavior already present at
 the run's starting revision: a valid painted seam may complete with a verified
 seam journal and native undo/redo, and paint discarded outside the target can

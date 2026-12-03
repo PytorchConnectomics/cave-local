@@ -85,6 +85,16 @@ def add_paint_geometry(original):
     # retains its original creating timestamp, so it cannot test new locality.
     labels[42:46, 18:30, 18:22] = 1503
     labels[42:46, 18:30, 26:30] = 1504
+    # Independent, non-adjacent objects for native fake-edge grow tests.
+    for value, x in ((1701, 2), (1702, 9), (1703, 18)):
+        labels[58:62, 2:6, x:x + 4] = value
+    # A pristine three-node bridge, all in one graph chunk. The earlier
+    # timestamp test uses different fake edges and cannot contaminate it.
+    for value, x, y in ((1711, 2, 18), (1712, 9, 18), (1713, 2, 25)):
+        box = np.s_[58:62, y:y + 4, x:x + 4]
+        if np.any(labels[box]):
+            raise ValueError('Grow bridge geometry overlaps an existing object')
+        labels[box] = value
     geometry = {
         'coordinate_order': 'XYZ', 'coordinates': 'voxel indices; nm centres = (voxel + 0.5) * resolution',
         'neck': {'labels': [1001], 'sources_vox': [[4, 5, 28]], 'sinks_vox': [[12, 5, 28]],
@@ -206,10 +216,17 @@ def create(output, variant="zyx", policy="source_labels", graph=None, port=8181,
         from supervoxel_paint import PAINT_LIMITS, MANUAL_LIMITS
         manifest['supervoxel_split']['paint'] = {**PAINT_LIMITS, **MANUAL_LIMITS,
                                                   'enabled': True, 'manual_enabled': True}
+        manifest['supervoxel_split']['grow'] = {'enabled': True}
     for name, data in [("manifest.json", manifest), ("expected.json", {
         "variant": variant, "shape_xyz": shape, "axes": axes, "unit": unit,
         "foreground_voxels": int(np.count_nonzero(labels)), "labels": expected,
         **({'paint_geometry': paint_geometry} if paint_geometry else {}),
+        **({'grow_geometry': {'labels': [1701, 1702, 1703],
+                              'points_vox': [[3, 3, 59], [10, 3, 59], [19, 3, 59]],
+                              'background_vox': [7, 3, 59],
+                              'bridge_labels': [1711, 1712, 1713],
+                              'bridge_points_vox': [[3, 19, 59], [10, 19, 59], [3, 26, 59]]}}
+           if paint_geometry else {}),
         "source_zyx_uint64_sha256": hashlib.sha256(labels.astype("<u8").tobytes()).hexdigest()})]:
         (output / name).write_text(json.dumps(data, indent=2) + "\n")
     print(output / "manifest.json")

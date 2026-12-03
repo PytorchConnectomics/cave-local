@@ -554,6 +554,73 @@ Repair remains available after the
 feature is disabled if provenance is retained. Do not delete pending records
 or manually clear native locks.
 
+## Point grow (opt-in)
+
+Point grow splits the 6-connected piece of the clicked segment into a new
+segment. It removes existing graph edges only; it does not refine supervoxels.
+It is off by default. Set `supervoxel_split.grow.enabled` and
+`supervoxel_split.enabled` on an `agglomerated_supervoxels` deployment to use
+it. Do not enable it on a real volume without the user's explicit scope.
+
+Send a request to `POST /segmentation/api/v1/table/<table>/split`:
+
+```json
+{"grow": {"point_nm": [100, 200, 300], "root_id": "12345"}}
+```
+
+The XYZ point is in nanometres; `root_id` is optional and refuses a stale
+selection. The `grow` object accepts only these two fields. A request with
+`grow` must not contain `paint`, `sources` or `sinks`, even with empty values.
+The `mincut` query parameter is ignored: grow always removes the exact
+boundary edges. Background clicks are refused. If removing the grown piece
+leaves multiple disconnected graph objects, all remainder roots are reported.
+
+The native response includes `operation_id` and `new_root_ids`, normally with
+a `grow` summary containing string ids, `point_root`, `grown_root`, `remainder_roots`,
+`grown_supervoxels`, `grown_voxels`, `removed_edges`, `verified`,
+`verification_error`, `changed_since` and `publication`. If response merging
+fails, the native response remains available without the summary; an error
+constructing the summary may instead produce `summary_error`. `verified: true`
+means the atom partition at the operation timestamp matched the predicted
+partition; `false` means it did not, and the client should offer undo by
+operation id. `null` means verification could not establish the isolated
+snapshot and `verification_error` explains why. `changed_since` indicates a
+later edit, independently of verification. Publication is `published`,
+`skipped`, or `failed` with an error; failure leaves the edit committed but
+meshes and downstream listeners may need refreshing. Native `/undo` and
+`/redo` accept the operation id.
+
+A committed edit returns HTTP 200 with its operation id, including when
+publication or verification fails, or with a `commit_warning` if a native
+post-commit step failed. The exception is HTTP 500 with
+`grow.commit: "committed"`, `grow.operation_id`, log-derived `new_root_ids`,
+and `publication.status: "not_attempted"`: the edit stands and the client
+should reload those roots. An error status means no grow graph write except
+for this committed response and HTTP 500 with `grow.commit: "uncertain"` and
+`grow.operation_id`. In the uncertain case the graph may or may not have
+changed; roots may remain indefinitely locked. Preserve the operation id and
+investigate PCG recovery before retrying. Point grow adds no CLI repair path;
+the paint-specific `svsplit repair --pcg-repair` requires a bound paint record.
+Refusals use `paint_refusal` with `kind`, `locations_nm` and
+`supervoxels`; kinds include `disabled`, `other_object`, `limit`,
+`background`, `object_changed`, `nothing_to_split`, `not_certified`, and
+`deadline`.
+
+`supervoxel_split.grow` accepts only the settings below. Numeric values are
+positive integers. The box limit bounds the whole-object voxel flood and its
+memory use; the default 64M voxels requires roughly 0.5 GiB for labels alone.
+
+| Setting | Default | Scope |
+|---|---|---|
+| `enabled` | `false` | Grow gate, requiring the parent gate. |
+| `max_object_atoms` | 100000 | Supervoxels in the object. |
+| `max_box_voxels` | 67108864 | Voxels in the object bounding box. |
+| `max_removed_edges` | 2000 | Boundary edges removed. |
+| `max_seconds` | 60 | Deadline checked between stages; lock waits and native operations can exceed it. |
+| `max_request_bytes` | 4096 | Raw body bytes. |
+
+The separate cave-seg-bio client is not changed by this server contract.
+
 ## Manual paint (experimental contract, incomplete)
 
 Manual paint version 2 is under development. Its route, background allocation,

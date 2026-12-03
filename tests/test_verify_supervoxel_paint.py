@@ -321,7 +321,9 @@ def harness(tmp_path):
 def test_required_case_catalog_has_all_additional_faults():
     assert set(CASES) == {"pa", "pb", "pc", "pd", "pd2", "pc2", "pc3", "pe", "pf", "pg", "ph",
                           "pi", "pi2", "pi3", "pj", "pj2", "pj3", "pj4", "pk", "pl", "pmr", "pm", "pn", "po",
-                          "px", "py", "pz", "panchor", "ps", "pr", "pwholepartial", "pforeignbisect", "perasefailure", "ppresplitfailure", "pstateerror", "pnc", "pp"}
+                          "px", "py", "pz", "panchor", "ps", "pr", "pwholepartial", "pforeignbisect", "perasefailure", "ppresplitfailure", "pstateerror", "pnc", "pp",
+                          "grow_split_merged", "grow_undo_redo", "grow_bridge", "grow_refusals",
+                          "grow_race", "grow_after_root_ids"}
     assert list(CASES)[-1] == "pi3", "partial-write ambiguity must not poison later cases"
     for name in CASES:
         assert callable(getattr(PaintVerifier, "case_" + name))
